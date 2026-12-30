@@ -199,10 +199,42 @@ await test('SteamCmFramer encodes/decodes PROTO_MASK (0x80000000) packets & PICS
   assert.equal(parsedKey.depotId, 1144401);
   assert.equal(parsedKey.depotKey.length, 32);
   assert.equal(parsedKey.depotKey[0], 0xAB);
+
+  // Verify CMsgClientPICSProductInfoResponse with exact Valve field 5 (buffer) & PICS access tokens (8906)
+  const picsApp = new ProtobufWriter()
+    .writeUint32(1, 1144400)
+    .writeUint32(2, 99999)
+    .writeBool(3, false)
+    .writeBytes(5, Utf8Codec.encode('"1144400" { "depots" { } }\0'));
+  const picsRespBody = new ProtobufWriter().writeMessage(1, picsApp).finish();
+  const parsedPics = SteamCmFramer.parsePicsAppInfoResponse(picsRespBody);
+  assert.equal(parsedPics.length, 1);
+  assert.equal(parsedPics[0].appId, 1144400);
+  assert.equal(parsedPics[0].vdfText.includes('"depots"'), true);
+
+  const tokEntry = new ProtobufWriter().writeUint32(1, 1144400).writeUint64(2, 12345678901234n);
+  const tokRespBody = new ProtobufWriter().writeMessage(3, tokEntry).finish();
+  const parsedToks = SteamCmFramer.parsePicsAccessTokenResponse(tokRespBody);
+  assert.equal(parsedToks.length, 1);
+  assert.equal(parsedToks[0].accessToken, 12345678901234n);
+
+  const mrcBody = SteamCmFramer.buildManifestRequestCodeBody(1144400, 1144401, '888888888888888', 'public');
+  assert.equal(mrcBody.length > 0, true);
+  const mrcResp = new ProtobufWriter().writeUint64(1, 987654321098765n).finish();
+  assert.equal(SteamCmFramer.parseManifestRequestCodeResponse(mrcResp), '987654321098765');
+
+  // Verify IEEE-754 float decoding (used by BeginAuthSessionViaQR_Response.interval)
+  const fBuf = new ArrayBuffer(4);
+  new DataView(fBuf).setFloat32(0, 5.0, true);
+  const fBits = new DataView(fBuf).getUint32(0, true);
+  const floatProto = new ProtobufWriter().writeFixed32(4, fBits).finish();
+  const floatFields = new ProtobufReader(floatProto).readAllFields();
+  assert.equal(Math.round(ProtobufReader.findFirst(floatFields, 4).asFloat()), 5);
 });
 
 await test('SteamManifestParser parses 4-section binary Steam Depot Manifest (0x71F617D0 + 0x1F4812BE)', () => {
   const chunkSha = new Uint8Array(20).fill(0x55);
+  const nameSha = new Uint8Array(20).fill(0x33);
   const fileSha = new Uint8Array(20).fill(0x77);
   const chunkMsg = new ProtobufWriter()
     .writeBytes(1, chunkSha)
@@ -210,12 +242,15 @@ await test('SteamManifestParser parses 4-section binary Steam Depot Manifest (0x
     .writeUint32(3, 0)
     .writeUint32(4, 4096)
     .writeUint32(5, 1024);
+  // Exact Valve ContentManifestPayload.FileMapping fields:
+  // 1=filename, 2=size, 3=flags, 4=sha_filename, 5=sha_content, 6=chunks
   const fileMsg = new ProtobufWriter()
     .writeString(1, 'data\\scenario\\first.ks')
     .writeUint64(2, 4096n)
     .writeUint64(3, 0n)
-    .writeBytes(4, fileSha)
-    .writeMessage(5, chunkMsg);
+    .writeBytes(4, nameSha)
+    .writeBytes(5, fileSha)
+    .writeMessage(6, chunkMsg);
   const payloadBytes = new ProtobufWriter().writeMessage(1, fileMsg).finish();
   const metaBytes = new ProtobufWriter()
     .writeUint32(1, 1144401)
@@ -242,6 +277,7 @@ await test('SteamManifestParser parses 4-section binary Steam Depot Manifest (0x
   assert.equal(manifest.manifestGid, '888888888888888');
   assert.equal(manifest.files.length, 1);
   assert.equal(manifest.files[0].filename, 'data/scenario/first.ks');
+  assert.equal(manifest.files[0].fileSha1Hex, '77'.repeat(20));
   assert.equal(manifest.files[0].chunks.length, 1);
   assert.equal(manifest.files[0].chunks[0].chunkSha1Hex, '55'.repeat(20));
 });

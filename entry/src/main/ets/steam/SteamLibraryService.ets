@@ -5,6 +5,7 @@ import { KNOWN_STEAM_GALGAMES, KnownGalgameEntry, SteamEndpoints, VN_GENRE_KEYWO
 import { FileUtils } from '../common/FileUtils';
 import { Logger } from '../common/Logger';
 import { SteamAchievement, SteamGame, SteamSession } from '../model/SteamModels';
+import { SteamAuthService } from './SteamAuthService';
 import { SteamCloudPlanner } from './SteamCloudPlanner';
 
 interface OwnedGamesApiGame {
@@ -176,9 +177,10 @@ export class SteamLibraryService {
 
     const req = http.createHttp();
     try {
+      const validToken = await SteamAuthService.getInstance().ensureValidAccessToken(session);
       const authParam = session.webApiKey.length > 0
         ? `key=${encodeURIComponent(session.webApiKey)}`
-        : `access_token=${encodeURIComponent(session.accessToken)}`;
+        : `access_token=${encodeURIComponent(validToken)}`;
       const url =
         `${SteamEndpoints.PLAYER_OWNED_GAMES}?${authParam}` +
         `&steamid=${session.steamId64}&include_appinfo=1&include_played_free_games=1&format=json`;

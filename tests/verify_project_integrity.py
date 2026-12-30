@@ -79,10 +79,18 @@ def main() -> None:
         ROOT / "AppScope/resources/base/media/app_icon.png",
         ROOT / "entry/src/main/resources/base/media/icon.png",
         ROOT / "entry/src/main/resources/base/media/startIcon.png",
+        ROOT / "entry/src/main/resources/rawfile/vn_assets/bg_shrine_autumn.png",
+        ROOT / "entry/src/main/resources/rawfile/vn_assets/bg_sakura_evening.png",
+        ROOT / "entry/src/main/resources/rawfile/vn_assets/bg_school_morning.png",
+        ROOT / "entry/src/main/resources/rawfile/vn_assets/bg_starlight_night.png",
+        ROOT / "entry/src/main/resources/rawfile/vn_assets/bg_cafe_interior.png",
+        ROOT / "entry/src/main/resources/rawfile/vn_assets/chara_murasame.png",
+        ROOT / "entry/src/main/resources/rawfile/vn_assets/chara_sora.png",
+        ROOT / "entry/src/main/resources/rawfile/vn_assets/chara_miu.png",
     ]:
         if not media_file.exists() or media_file.stat().st_size < 100:
             errors.append(f"Missing or empty PNG resource: {media_file}")
-    print("  [CHECK] Verified HarmonyOS PNG icon resources")
+    print("  [CHECK] Verified HarmonyOS PNG icons & bundled anime VN artwork assets")
 
     # 4. Verify NAPI symbol parity (index.d.ts <-> napi_init.cpp)
     dts_text = (ROOT / "entry/src/main/cpp/types/libgalengine/index.d.ts").read_text(encoding="utf-8")

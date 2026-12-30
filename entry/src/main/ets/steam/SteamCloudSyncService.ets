@@ -16,6 +16,7 @@ import {
   SteamSession,
   UfsSaveRule
 } from '../model/SteamModels';
+import { SteamAuthService } from './SteamAuthService';
 import { SteamCloudPlanner, SyncBaselineRecord } from './SteamCloudPlanner';
 
 interface UploadHttpHeader {
@@ -23,14 +24,19 @@ interface UploadHttpHeader {
   value: string;
 }
 
-interface BeginUploadInstruction {
-  ugcid: string;
-  timestamp: number;
+interface UploadBlockInstruction {
   urlHost: string;
   urlPath: string;
   useHttps: boolean;
+  httpMethod: number; // 1=GET, 2=HEAD, 3=POST, 4=PUT, 5=DELETE
   headers: UploadHttpHeader[];
-  blockUpload: boolean;
+  blockOffset: number;
+  blockLength: number;
+}
+
+interface BeginUploadResponse {
+  encryptFile: boolean;
+  blocks: UploadBlockInstruction[];
 }
 
 export class SteamCloudSyncService {
@@ -119,9 +125,10 @@ export class SteamCloudSyncService {
     reqWriter.writeUint32(3, 500);  // count
     reqWriter.writeUint32(4, 0);    // start_index
 
+    const token = await SteamAuthService.getInstance().ensureValidAccessToken(session);
     const respBytes = await this.callCloudProtobuf(
       SteamEndpoints.CLOUD_ENUMERATE_FILES,
-      session.accessToken,
+      token,
       reqWriter.finish(),
       true
     );
@@ -129,14 +136,16 @@ export class SteamCloudSyncService {
     const fileFields = ProtobufReader.findAll(fields, 1); // repeated CCloud_UserFile files = 1
     const files: CloudFileMeta[] = [];
 
+    // CCloud_UserFile exact Valve proto:
+    // 1=appid, 2=ugcid, 3=filename, 4=timestamp(uint64), 5=file_size(uint32), 6=url(string), 10=file_sha(string)
     for (let i = 0; i < fileFields.length; i++) {
       const ff = new ProtobufReader(fileFields[i].asBytes()).readAllFields();
       const rawFilename = ProtobufReader.findFirst(ff, 3)?.asString() ?? '';
-      const fileSize = ProtobufReader.findFirst(ff, 4)?.asNumber() ?? 0;
-      const timestamp = ProtobufReader.findFirst(ff, 5)?.asNumber() ?? 0;
-      const shaBytes = ProtobufReader.findFirst(ff, 7)?.asBytes() ?? new Uint8Array(0);
-      const url = ProtobufReader.findFirst(ff, 9)?.asString() ?? '';
-      const persisted = ProtobufReader.findFirst(ff, 11)?.asBool() ?? true;
+      const timestamp = ProtobufReader.findFirst(ff, 4)?.asNumber() ?? 0;
+      const fileSize = ProtobufReader.findFirst(ff, 5)?.asNumber() ?? 0;
+      const url = ProtobufReader.findFirst(ff, 6)?.asString() ?? '';
+      const shaField = ProtobufReader.findFirst(ff, 10);
+      const sha1Hex = shaField !== null ? shaField.asString().toLowerCase() : '';
 
       const parsedUrl = this.splitUrl(url);
       files.push({
@@ -146,10 +155,10 @@ export class SteamCloudSyncService {
         relativePath: this.stripRootPrefix(rawFilename),
         size: fileSize,
         timestampSec: timestamp,
-        sha1Hex: HexCodec.encode(shaBytes),
+        sha1Hex: sha1Hex,
         urlHost: parsedUrl[0],
         urlPath: parsedUrl[1],
-        persisted: persisted
+        persisted: true
       });
     }
     return files;
@@ -356,6 +365,7 @@ export class SteamCloudSyncService {
     }
 
     // Request pre-authenticated download URL via ICloudService/ClientFileDownload
+    const token = await SteamAuthService.getInstance().ensureValidAccessToken(session);
     const reqWriter = new ProtobufWriter();
     reqWriter.writeUint32(1, remote.appId);
     reqWriter.writeString(2, remote.filename);
@@ -363,14 +373,26 @@ export class SteamCloudSyncService {
 
     const respBytes = await this.callCloudProtobuf(
       SteamEndpoints.CLOUD_CLIENT_DOWNLOAD,
-      session.accessToken,
+      token,
       reqWriter.finish(),
       false
     );
+    // CCloud_ClientFileDownload_Response exact Valve proto:
+    // 7=url_host, 8=url_path, 9=use_https, 10=repeated HTTPHeaders request_headers
     const fields = new ProtobufReader(respBytes).readAllFields();
-    const urlHost = ProtobufReader.findFirst(fields, 5)?.asString() ?? remote.urlHost;
-    const urlPath = ProtobufReader.findFirst(fields, 6)?.asString() ?? remote.urlPath;
-    const useHttps = ProtobufReader.findFirst(fields, 7)?.asBool() ?? true;
+    const urlHost = ProtobufReader.findFirst(fields, 7)?.asString() ?? remote.urlHost;
+    const urlPath = ProtobufReader.findFirst(fields, 8)?.asString() ?? remote.urlPath;
+    const useHttps = ProtobufReader.findFirst(fields, 9)?.asBool() ?? true;
+    const reqHeaders: Record<string, string> = {};
+    const headerFields = ProtobufReader.findAll(fields, 10);
+    for (let i = 0; i < headerFields.length; i++) {
+      const hf = new ProtobufReader(headerFields[i].asBytes()).readAllFields();
+      const name = ProtobufReader.findFirst(hf, 1)?.asString() ?? '';
+      const value = ProtobufReader.findFirst(hf, 2)?.asString() ?? '';
+      if (name.length > 0) {
+        reqHeaders[name] = value;
+      }
+    }
 
     if (urlHost.length === 0) {
       throw new Error(`No download host returned for cloud file ${remote.filename}`);
@@ -381,6 +403,7 @@ export class SteamCloudSyncService {
     try {
       const resp = await httpReq.request(downloadUrl, {
         method: http.RequestMethod.GET,
+        header: reqHeaders,
         expectDataType: http.HttpDataType.ARRAY_BUFFER,
         connectTimeout: 15000,
         readTimeout: 30000
@@ -409,7 +432,9 @@ export class SteamCloudSyncService {
       return;
     }
 
-    // Step 1: ClientBeginFileUpload
+    const token = await SteamAuthService.getInstance().ensureValidAccessToken(session);
+
+    // Step 1: ClientBeginFileUpload (platforms_to_sync = 0xFFFFFFFF = All platforms)
     const shaBytes = HexCodec.decode(local.sha1Hex);
     const beginReq = new ProtobufWriter();
     beginReq.writeUint32(1, appId);
@@ -418,43 +443,51 @@ export class SteamCloudSyncService {
     beginReq.writeBytes(4, shaBytes);          // file_sha
     beginReq.writeUint64(5, BigInt(local.timestampSec));
     beginReq.writeString(6, local.cloudFilename);
-    beginReq.writeUint32(7, 1);                // platforms_to_sync = All
+    beginReq.writeUint32(7, 0xFFFFFFFF);       // platforms_to_sync = All
 
     const beginRespBytes = await this.callCloudProtobuf(
       SteamEndpoints.CLOUD_BEGIN_UPLOAD,
-      session.accessToken,
+      token,
       beginReq.finish(),
       false
     );
-    const instr = this.parseBeginUploadResponse(beginRespBytes);
+    const beginResp = this.parseBeginUploadResponse(beginRespBytes);
 
-    // Step 2: HTTP PUT raw file data to Valve/S3 presigned URL
-    let transferSucceeded = false;
-    if (instr.urlHost.length > 0) {
-      const putUrl = `${instr.useHttps ? 'https' : 'http'}://${instr.urlHost}${instr.urlPath}`;
-      const putHeaders: Record<string, string> = {};
-      for (let i = 0; i < instr.headers.length; i++) {
-        putHeaders[instr.headers[i].name] = instr.headers[i].value;
+    // Step 2: Upload each ClientCloudFileUploadBlockDetails block to Valve/S3 presigned URL
+    let transferSucceeded = true;
+    for (let bIdx = 0; bIdx < beginResp.blocks.length; bIdx++) {
+      const blk = beginResp.blocks[bIdx];
+      if (blk.urlHost.length === 0) {
+        continue;
       }
+      const putUrl = `${blk.useHttps ? 'https' : 'http'}://${blk.urlHost}${blk.urlPath}`;
+      const putHeaders: Record<string, string> = {};
+      for (let i = 0; i < blk.headers.length; i++) {
+        putHeaders[blk.headers[i].name] = blk.headers[i].value;
+      }
+      const startOff = Math.max(0, blk.blockOffset);
+      const endOff = blk.blockLength > 0
+        ? Math.min(fileBytes.length, startOff + blk.blockLength)
+        : fileBytes.length;
+      const slice = fileBytes.slice(startOff, endOff);
+      const method = blk.httpMethod === 3 ? http.RequestMethod.POST : http.RequestMethod.PUT;
+
       const putReq = http.createHttp();
       try {
         const putResp = await putReq.request(putUrl, {
-          method: http.RequestMethod.PUT,
+          method: method,
           header: putHeaders,
-          extraData: fileBytes.buffer.slice(fileBytes.byteOffset, fileBytes.byteOffset + fileBytes.byteLength),
+          extraData: slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength),
           connectTimeout: 20000,
           readTimeout: 45000
         });
-        transferSucceeded = putResp.responseCode >= 200 && putResp.responseCode < 300;
-        if (!transferSucceeded) {
-          throw new Error(`Cloud PUT failed HTTP ${putResp.responseCode}`);
+        if (putResp.responseCode < 200 || putResp.responseCode >= 300) {
+          transferSucceeded = false;
+          throw new Error(`Cloud block PUT failed HTTP ${putResp.responseCode}`);
         }
       } finally {
         putReq.destroy();
       }
-    } else {
-      // Server already has identical content hash (deduplicated)
-      transferSucceeded = true;
     }
 
     // Step 3: ClientCommitFileUpload
@@ -466,32 +499,45 @@ export class SteamCloudSyncService {
 
     await this.callCloudProtobuf(
       SteamEndpoints.CLOUD_COMMIT_UPLOAD,
-      session.accessToken,
+      token,
       commitReq.finish(),
       false
     );
   }
 
-  private parseBeginUploadResponse(bytes: Uint8Array): BeginUploadInstruction {
+  // CCloud_ClientBeginFileUpload_Response exact Valve proto:
+  // 1=encrypt_file, 2=repeated ClientCloudFileUploadBlockDetails block_requests
+  private parseBeginUploadResponse(bytes: Uint8Array): BeginUploadResponse {
     const fields = new ProtobufReader(bytes).readAllFields();
-    const headers: UploadHttpHeader[] = [];
-    const headerFields = ProtobufReader.findAll(fields, 6);
-    for (let i = 0; i < headerFields.length; i++) {
-      const hf = new ProtobufReader(headerFields[i].asBytes()).readAllFields();
-      const name = ProtobufReader.findFirst(hf, 1)?.asString() ?? '';
-      const value = ProtobufReader.findFirst(hf, 2)?.asString() ?? '';
-      if (name.length > 0) {
-        headers.push({ name: name, value: value });
+    const encryptFile = ProtobufReader.findFirst(fields, 1)?.asBool() ?? false;
+    const blocks: UploadBlockInstruction[] = [];
+    const blockFields = ProtobufReader.findAll(fields, 2);
+
+    for (let i = 0; i < blockFields.length; i++) {
+      const bf = new ProtobufReader(blockFields[i].asBytes()).readAllFields();
+      const headers: UploadHttpHeader[] = [];
+      const headerFields = ProtobufReader.findAll(bf, 5);
+      for (let j = 0; j < headerFields.length; j++) {
+        const hf = new ProtobufReader(headerFields[j].asBytes()).readAllFields();
+        const name = ProtobufReader.findFirst(hf, 1)?.asString() ?? '';
+        const value = ProtobufReader.findFirst(hf, 2)?.asString() ?? '';
+        if (name.length > 0) {
+          headers.push({ name: name, value: value });
+        }
       }
+      blocks.push({
+        urlHost: ProtobufReader.findFirst(bf, 1)?.asString() ?? '',
+        urlPath: ProtobufReader.findFirst(bf, 2)?.asString() ?? '',
+        useHttps: ProtobufReader.findFirst(bf, 3)?.asBool() ?? true,
+        httpMethod: ProtobufReader.findFirst(bf, 4)?.asNumber() ?? 4,
+        headers: headers,
+        blockOffset: ProtobufReader.findFirst(bf, 6)?.asNumber() ?? 0,
+        blockLength: ProtobufReader.findFirst(bf, 7)?.asNumber() ?? 0
+      });
     }
     return {
-      ugcid: ProtobufReader.findFirst(fields, 1)?.asBigInt().toString() ?? '0',
-      timestamp: ProtobufReader.findFirst(fields, 2)?.asNumber() ?? 0,
-      urlHost: ProtobufReader.findFirst(fields, 3)?.asString() ?? '',
-      urlPath: ProtobufReader.findFirst(fields, 4)?.asString() ?? '',
-      useHttps: ProtobufReader.findFirst(fields, 5)?.asBool() ?? true,
-      headers: headers,
-      blockUpload: ProtobufReader.findFirst(fields, 7)?.asBool() ?? false
+      encryptFile: encryptFile,
+      blocks: blocks
     };
   }
 

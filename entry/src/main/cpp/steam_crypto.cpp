@@ -333,6 +333,252 @@ std::vector<uint8_t> SteamCrypto::UnpackSteamManifestZip(const uint8_t* input, s
     return std::vector<uint8_t>(input, input + inputLen);
 }
 
+std::vector<uint8_t> SteamCrypto::DecompressLzmaRaw(
+    const uint8_t props[5],
+    const uint8_t* compressed,
+    size_t compressedLen,
+    size_t expectedOutSize
+) {
+    if (compressedLen < 5 || expectedOutSize == 0 || expectedOutSize > (256u * 1024u * 1024u)) {
+        return {};
+    }
+    uint8_t propByte = props[0];
+    if (propByte >= 225) {
+        return {};
+    }
+    unsigned int lc = propByte % 9;
+    propByte /= 9;
+    unsigned int lp = propByte % 5;
+    unsigned int pb = propByte / 5;
+    uint32_t dictSize = ReadLE32(props + 1);
+    if (dictSize < 4096) dictSize = 4096;
+
+    constexpr uint32_t kNumBitModelTotalBits = 11;
+    constexpr uint32_t kBitModelTotal = 1u << kNumBitModelTotalBits;
+    constexpr uint32_t kNumMoveBits = 5;
+    constexpr uint32_t kNumPosBitsMax = 4;
+    constexpr uint32_t kNumStates = 12;
+    constexpr uint32_t kNumLenToPosStates = 4;
+    constexpr uint32_t kEndPosModelIndex = 14;
+    constexpr uint32_t kNumFullDistances = 1u << (kEndPosModelIndex >> 1);
+    constexpr uint32_t kNumAlignBits = 4;
+
+    uint32_t range = 0xFFFFFFFFu;
+    uint32_t code = 0;
+    size_t inPos = 0;
+    if (compressed[0] != 0) {
+        return {};
+    }
+    inPos = 1;
+    for (int i = 0; i < 4; ++i) {
+        code = (code << 8) | (inPos < compressedLen ? compressed[inPos++] : 0);
+    }
+
+    auto normalize = [&]() {
+        if (range < 0x01000000u) {
+            range <<= 8;
+            code = (code << 8) | (inPos < compressedLen ? compressed[inPos++] : 0);
+        }
+    };
+
+    auto decodeBit = [&](uint16_t& prob) -> uint32_t {
+        uint32_t bound = (range >> kNumBitModelTotalBits) * prob;
+        if (code < bound) {
+            range = bound;
+            prob = static_cast<uint16_t>(prob + ((kBitModelTotal - prob) >> kNumMoveBits));
+            normalize();
+            return 0;
+        } else {
+            range -= bound;
+            code -= bound;
+            prob = static_cast<uint16_t>(prob - (prob >> kNumMoveBits));
+            normalize();
+            return 1;
+        }
+    };
+
+    auto decodeBitTree = [&](uint16_t* probs, int numBits) -> uint32_t {
+        uint32_t m = 1;
+        for (int i = 0; i < numBits; ++i) {
+            m = (m << 1) | decodeBit(probs[m]);
+        }
+        return m - (1u << numBits);
+    };
+
+    auto decodeBitTreeReverse = [&](uint16_t* probs, int numBits) -> uint32_t {
+        uint32_t m = 1;
+        uint32_t sym = 0;
+        for (int i = 0; i < numBits; ++i) {
+            uint32_t bit = decodeBit(probs[m]);
+            m = (m << 1) | bit;
+            sym |= (bit << i);
+        }
+        return sym;
+    };
+
+    auto decodeDirectBits = [&](int numBits) -> uint32_t {
+        uint32_t res = 0;
+        for (int i = 0; i < numBits; ++i) {
+            range >>= 1;
+            code -= range;
+            uint32_t t = 0u - (code >> 31);
+            code += range & t;
+            res = (res << 1) | (1u - (t & 1u));
+            normalize();
+        }
+        return res;
+    };
+
+    struct LenDecoder {
+        uint16_t choice = 1024;
+        uint16_t choice2 = 1024;
+        uint16_t low[1u << kNumPosBitsMax][8];
+        uint16_t mid[1u << kNumPosBitsMax][8];
+        uint16_t high[256];
+        LenDecoder() {
+            for (auto& row : low) for (auto& v : row) v = 1024;
+            for (auto& row : mid) for (auto& v : row) v = 1024;
+            for (auto& v : high) v = 1024;
+        }
+    };
+
+    auto decodeLen = [&](LenDecoder& ld, uint32_t posState) -> uint32_t {
+        if (decodeBit(ld.choice) == 0) {
+            return decodeBitTree(ld.low[posState], 3);
+        }
+        if (decodeBit(ld.choice2) == 0) {
+            return 8u + decodeBitTree(ld.mid[posState], 3);
+        }
+        return 16u + decodeBitTree(ld.high, 8);
+    };
+
+    std::vector<uint16_t> isMatch(kNumStates << kNumPosBitsMax, 1024);
+    std::vector<uint16_t> isRep(kNumStates, 1024);
+    std::vector<uint16_t> isRepG0(kNumStates, 1024);
+    std::vector<uint16_t> isRepG1(kNumStates, 1024);
+    std::vector<uint16_t> isRepG2(kNumStates, 1024);
+    std::vector<uint16_t> isRep0Long(kNumStates << kNumPosBitsMax, 1024);
+    std::vector<uint16_t> posSlot(kNumLenToPosStates * 64, 1024);
+    std::vector<uint16_t> posDecoders(kNumFullDistances - kEndPosModelIndex + 1, 1024);
+    uint16_t alignDec[1u << kNumAlignBits];
+    for (auto& v : alignDec) v = 1024;
+
+    uint32_t numLitProbs = 0x300u << (lc + lp);
+    std::vector<uint16_t> litProbs(numLitProbs, 1024);
+    LenDecoder lenDec;
+    LenDecoder repLenDec;
+
+    std::vector<uint8_t> out;
+    out.reserve(expectedOutSize);
+
+    uint32_t state = 0;
+    uint32_t rep0 = 0, rep1 = 0, rep2 = 0, rep3 = 0;
+    uint32_t posMask = (1u << pb) - 1u;
+    uint32_t lpMask = (1u << lp) - 1u;
+
+    while (out.size() < expectedOutSize) {
+        uint32_t posState = static_cast<uint32_t>(out.size()) & posMask;
+        if (decodeBit(isMatch[(state << kNumPosBitsMax) + posState]) == 0) {
+            uint8_t prevByte = out.empty() ? 0 : out.back();
+            uint32_t litState = ((static_cast<uint32_t>(out.size()) & lpMask) << lc) + (prevByte >> (8 - lc));
+            uint16_t* probs = litProbs.data() + litState * 0x300u;
+            uint32_t sym = 1;
+            if (state >= 7) {
+                uint8_t matchByte = (rep0 < out.size()) ? out[out.size() - 1 - rep0] : 0;
+                do {
+                    uint32_t matchBit = (matchByte >> 7) & 1u;
+                    matchByte <<= 1;
+                    uint32_t bit = decodeBit(probs[((1u + matchBit) << 8) + sym]);
+                    sym = (sym << 1) | bit;
+                    if (matchBit != bit) {
+                        while (sym < 0x100u) sym = (sym << 1) | decodeBit(probs[sym]);
+                        break;
+                    }
+                } while (sym < 0x100u);
+            } else {
+                while (sym < 0x100u) sym = (sym << 1) | decodeBit(probs[sym]);
+            }
+            out.push_back(static_cast<uint8_t>(sym - 0x100u));
+            state = (state < 4) ? 0 : (state < 10 ? state - 3 : state - 6);
+        } else {
+            uint32_t len = 0;
+            if (decodeBit(isRep[state]) == 1) {
+                if (decodeBit(isRepG0[state]) == 0) {
+                    if (decodeBit(isRep0Long[(state << kNumPosBitsMax) + posState]) == 0) {
+                        state = state < 7 ? 9 : 11;
+                        if (rep0 >= out.size()) return {};
+                        out.push_back(out[out.size() - 1 - rep0]);
+                        continue;
+                    }
+                } else {
+                    uint32_t dist = 0;
+                    if (decodeBit(isRepG1[state]) == 0) {
+                        dist = rep1;
+                    } else {
+                        if (decodeBit(isRepG2[state]) == 0) {
+                            dist = rep2;
+                        } else {
+                            dist = rep3;
+                            rep3 = rep2;
+                        }
+                        rep2 = rep1;
+                    }
+                    rep1 = rep0;
+                    rep0 = dist;
+                }
+                len = decodeLen(repLenDec, posState) + 2;
+                state = state < 7 ? 8 : 11;
+            } else {
+                rep3 = rep2;
+                rep2 = rep1;
+                rep1 = rep0;
+                len = decodeLen(lenDec, posState) + 2;
+                state = state < 7 ? 7 : 10;
+                uint32_t lenState = (len - 2 < kNumLenToPosStates) ? (len - 2) : (kNumLenToPosStates - 1);
+                uint32_t slot = decodeBitTree(posSlot.data() + lenState * 64, 6);
+                if (slot >= 4) {
+                    int numDirectBits = static_cast<int>((slot >> 1) - 1);
+                    rep0 = (2u | (slot & 1u)) << numDirectBits;
+                    if (slot < kEndPosModelIndex) {
+                        rep0 += decodeBitTreeReverse(posDecoders.data() + rep0 - slot - 1, numDirectBits);
+                    } else {
+                        rep0 += decodeDirectBits(numDirectBits - kNumAlignBits) << kNumAlignBits;
+                        rep0 += decodeBitTreeReverse(alignDec, kNumAlignBits);
+                    }
+                } else {
+                    rep0 = slot;
+                }
+                if (rep0 == 0xFFFFFFFFu) {
+                    break; // End-of-stream marker
+                }
+            }
+            if (rep0 >= out.size() || rep0 >= dictSize) {
+                return {};
+            }
+            for (uint32_t k = 0; k < len && out.size() < expectedOutSize; ++k) {
+                out.push_back(out[out.size() - 1 - rep0]);
+            }
+        }
+    }
+    return out;
+}
+
+// Steam VZip ("VZ") format:
+// 7-byte header ('V','Z',ver,crc/ts[4]) + 5-byte LZMA props + LZMA stream + 10-byte footer (crc32[4], size[4], 'v','Z')
+std::vector<uint8_t> SteamCrypto::UnpackSteamVZip(const uint8_t* input, size_t inputLen) {
+    if (inputLen < 22 || input[0] != 'V' || input[1] != 'Z') {
+        return {};
+    }
+    if (input[inputLen - 2] != 'v' || input[inputLen - 1] != 'Z') {
+        return {};
+    }
+    uint32_t expectedSize = ReadLE32(input + inputLen - 6);
+    const uint8_t* props = input + 7;
+    const uint8_t* comp = input + 12;
+    size_t compLen = inputLen - 22;
+    return DecompressLzmaRaw(props, comp, compLen, expectedSize);
+}
+
 std::vector<uint8_t> SteamCrypto::DecryptAndDecompressChunk(
     const uint8_t* encrypted,
     size_t encryptedLen,
@@ -343,6 +589,14 @@ std::vector<uint8_t> SteamCrypto::DecryptAndDecompressChunk(
     auto decrypted = DecryptSteamSymmetric(encrypted, encryptedLen, key32, keyLen);
     if (decrypted.empty()) {
         return {};
+    }
+    // Check Valve VZip ("VZ") LZMA container (used heavily by classic & modern Steam Galgames)
+    if (decrypted.size() >= 22 && decrypted[0] == 'V' && decrypted[1] == 'Z' &&
+        decrypted[decrypted.size() - 2] == 'v' && decrypted[decrypted.size() - 1] == 'Z') {
+        auto lzmaOut = UnpackSteamVZip(decrypted.data(), decrypted.size());
+        if (!lzmaOut.empty()) {
+            return lzmaOut;
+        }
     }
     // Check ZIP container ("PK\x03\x04")
     if (decrypted.size() >= 30 && decrypted[0] == 'P' && decrypted[1] == 'K' &&

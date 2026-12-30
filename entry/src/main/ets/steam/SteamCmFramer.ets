@@ -29,7 +29,13 @@ export interface ParsedDepotKeyResponse {
 export interface ParsedPicsAppInfo {
   appId: number;
   changeNumber: number;
+  missingToken: boolean;
   vdfText: string;
+}
+
+export interface ParsedPicsAccessToken {
+  appId: number;
+  accessToken: bigint;
 }
 
 export class SteamCmFramer {
@@ -168,16 +174,47 @@ export class SteamCmFramer {
     return packets;
   }
 
-  // CMsgClientLogon (EMsg 5514) using modern JWT access_token / refresh_token
+  // CMsgClientLogon (EMsg 5514) verified against Valve steammessages_clientserver_login.proto
   static buildClientLogonBody(accountName: string, refreshToken: string, machineName: string): Uint8Array {
     const w = new ProtobufWriter();
-    w.writeUint32(1, 65580); // protocol_version
-    w.writeUint32(7, 20);    // client_os_type (Linux/ARM64 compatible generic client)
-    w.writeString(50, accountName);
-    w.writeString(101, machineName);
-    w.writeString(108, refreshToken); // access_token field in CMsgClientLogon
-    w.writeBool(115, true);           // supports_rate_limit_response
+    w.writeUint32(1, 65580);          // protocol_version = 1
+    w.writeUint32(5, 1771);           // client_package_version = 5
+    w.writeString(6, 'schinese');     // client_language = 6
+    w.writeUint32(7, 16);             // client_os_type = 7 (Windows 10 compatible for Galgame depots)
+    w.writeBool(8, true);             // should_remember_password = 8
+    w.writeString(50, accountName);   // account_name = 50
+    w.writeString(96, machineName);   // machine_name = 96
+    w.writeBool(102, true);           // supports_rate_limit_response = 102
+    w.writeString(108, refreshToken); // access_token = 108 (JWT refresh_token)
     return w.finish();
+  }
+
+  // CMsgClientPICSAccessTokenRequest (EMsg 8905)
+  static buildPicsAccessTokenRequestBody(appIds: number[]): Uint8Array {
+    const w = new ProtobufWriter();
+    for (let i = 0; i < appIds.length; i++) {
+      w.writeUint32(2, appIds[i]); // repeated uint32 appids = 2
+    }
+    return w.finish();
+  }
+
+  // CMsgClientPICSAccessTokenResponse (EMsg 8906)
+  static parsePicsAccessTokenResponse(body: Uint8Array): ParsedPicsAccessToken[] {
+    const tokens: ParsedPicsAccessToken[] = [];
+    const fields = new ProtobufReader(body).readAllFields();
+    const appTokenFields = ProtobufReader.findAll(fields, 3); // repeated AppToken app_access_tokens = 3
+    for (let i = 0; i < appTokenFields.length; i++) {
+      const sub = new ProtobufReader(appTokenFields[i].asBytes()).readAllFields();
+      const appIdField = ProtobufReader.findFirst(sub, 1);
+      const tokenField = ProtobufReader.findFirst(sub, 2);
+      if (appIdField !== null && tokenField !== null) {
+        tokens.push({
+          appId: appIdField.asNumber(),
+          accessToken: tokenField.asBigInt()
+        });
+      }
+    }
+    return tokens;
   }
 
   // CMsgClientPICSProductInfoRequest (EMsg 8903)
@@ -196,6 +233,7 @@ export class SteamCmFramer {
   }
 
   // CMsgClientPICSProductInfoResponse (EMsg 8904)
+  // AppInfo: 1=appid, 2=change_number, 3=missing_token, 4=sha, 5=buffer, 6=only_public, 7=size
   static parsePicsAppInfoResponse(body: Uint8Array): ParsedPicsAppInfo[] {
     const results: ParsedPicsAppInfo[] = [];
     const fields = new ProtobufReader(body).readAllFields();
@@ -204,7 +242,8 @@ export class SteamCmFramer {
       const subFields = new ProtobufReader(appFields[i].asBytes()).readAllFields();
       const appIdField = ProtobufReader.findFirst(subFields, 1);
       const changeField = ProtobufReader.findFirst(subFields, 2);
-      const bufferField = ProtobufReader.findFirst(subFields, 6);
+      const missingField = ProtobufReader.findFirst(subFields, 3);
+      const bufferField = ProtobufReader.findFirst(subFields, 5);
       if (appIdField !== null) {
         let vdfText = '';
         if (bufferField !== null) {
@@ -216,11 +255,34 @@ export class SteamCmFramer {
         results.push({
           appId: appIdField.asNumber(),
           changeNumber: changeField !== null ? changeField.asNumber() : 0,
+          missingToken: missingField !== null ? missingField.asBool() : false,
           vdfText: vdfText
         });
       }
     }
     return results;
+  }
+
+  // CContentServerDirectory_GetManifestRequestCode_Request (via ServiceMethod ContentServerDirectory.GetManifestRequestCode#1)
+  static buildManifestRequestCodeBody(
+    appId: number,
+    depotId: number,
+    manifestGid: string,
+    appBranch: string = 'public'
+  ): Uint8Array {
+    const w = new ProtobufWriter();
+    w.writeUint32(1, appId);
+    w.writeUint32(2, depotId);
+    w.writeUint64(3, BigInt(manifestGid));
+    w.writeString(4, appBranch);
+    return w.finish();
+  }
+
+  // CContentServerDirectory_GetManifestRequestCode_Response
+  static parseManifestRequestCodeResponse(body: Uint8Array): string {
+    const fields = new ProtobufReader(body).readAllFields();
+    const codeField = ProtobufReader.findFirst(fields, 1);
+    return codeField !== null ? codeField.asBigInt().toString() : '0';
   }
 
   // CMsgClientGetDepotDecryptionKey (EMsg 5438)

@@ -183,8 +183,8 @@ void VnRenderer::ResizeSurface(uint64_t width, uint64_t height) {
     std::lock_guard<std::mutex> lock(mutex_);
     width_ = width > 0 ? width : width_;
     height_ = height > 0 ? height : height_;
-    if (eglDisplay_ != EGL_NO_DISPLAY && eglSurface_ != EGL_NO_SURFACE) {
-        glViewport(0, 0, static_cast<GLsizei>(width_), static_cast<GLsizei>(height_));
+    if (eglDisplay_ != EGL_NO_DISPLAY && eglSurface_ != EGL_NO_SURFACE && program_ != 0) {
+        RenderFrame();
     }
 }
 
@@ -225,7 +225,10 @@ void VnRenderer::RenderFrame() {
     if (eglDisplay_ == EGL_NO_DISPLAY || eglSurface_ == EGL_NO_SURFACE || program_ == 0) {
         return;
     }
-    eglMakeCurrent(eglDisplay_, eglSurface_, eglSurface_, eglContext_);
+    if (eglMakeCurrent(eglDisplay_, eglSurface_, eglSurface_, eglContext_) != EGL_TRUE) {
+        OH_LOG_WARN(LOG_APP, "eglMakeCurrent failed in RenderFrame (err=0x%{public}x)", eglGetError());
+        return;
+    }
     glViewport(0, 0, static_cast<GLsizei>(width_), static_cast<GLsizei>(height_));
     glUseProgram(program_);
 
@@ -256,6 +259,8 @@ void VnRenderer::RenderFrame() {
     glDisableVertexAttribArray(0);
 
     eglSwapBuffers(eglDisplay_, eglSurface_);
+    // Release EGL context from calling thread so cross-thread calls from ArkTS/UI/XComponent never hit EGL_BAD_ACCESS
+    eglMakeCurrent(eglDisplay_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 }
 
 bool VnRenderer::PlayAudioChannel(const std::string& channel, const std::string& filePath, bool loop, float volume) {

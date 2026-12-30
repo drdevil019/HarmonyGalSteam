@@ -232,6 +232,18 @@ napi_value LoadExternalEnginePlugin(napi_env env, napi_callback_info info) {
     return res;
 }
 
+napi_value DecodeTlgToBmp(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc < 1) return CreateArrayBuffer(env, {});
+    void* data = nullptr;
+    size_t len = 0;
+    napi_get_arraybuffer_info(env, args[0], &data, &len);
+    auto out = harmonygal::ArchiveReader::DecodeTlgToBmp(static_cast<const uint8_t*>(data), len);
+    return CreateArrayBuffer(env, out);
+}
+
 // OH_NativeXComponent lifecycle callbacks
 void OnSurfaceCreatedCB(OH_NativeXComponent* component, void* window) {
     uint64_t width = 1280, height = 720;
@@ -278,7 +290,8 @@ static napi_value Init(napi_env env, napi_value exports) {
         { "triggerVnTouch", nullptr, TriggerVnTouch, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "playNativeAudio", nullptr, PlayNativeAudio, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "stopNativeAudio", nullptr, StopNativeAudio, nullptr, nullptr, nullptr, napi_default, nullptr },
-        { "loadExternalEnginePlugin", nullptr, LoadExternalEnginePlugin, nullptr, nullptr, nullptr, napi_default, nullptr }
+        { "loadExternalEnginePlugin", nullptr, LoadExternalEnginePlugin, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "decodeTlgToBmp", nullptr, DecodeTlgToBmp, nullptr, nullptr, nullptr, napi_default, nullptr }
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
 

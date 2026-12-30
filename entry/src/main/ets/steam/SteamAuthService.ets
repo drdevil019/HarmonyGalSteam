@@ -15,6 +15,13 @@ interface SteamJwtPayload {
   iss?: string;
 }
 
+export interface SteamAuthPollOutcome {
+  status: string; // 'pending' | 'rotated' | 'authenticated'
+  session: SteamSession | null;
+  newClientId: string;
+  newChallengeUrl: string;
+}
+
 const PREF_NAME: string = 'harmony_gal_steam_auth';
 const SESSION_KEY: string = 'steam_session_json';
 
@@ -84,6 +91,21 @@ export class SteamRsaHelper {
       return parsed.sub !== undefined ? parsed.sub : '';
     } catch (_e) {
       return '';
+    }
+  }
+
+  static extractJwtExp(jwtToken: string): number {
+    const parts = jwtToken.split('.');
+    if (parts.length < 2) {
+      return 0;
+    }
+    try {
+      const payloadBytes = Base64Codec.decode(parts[1]);
+      const payloadText = Utf8Codec.decode(payloadBytes);
+      const parsed: SteamJwtPayload = JSON.parse(payloadText) as SteamJwtPayload;
+      return parsed.exp !== undefined ? parsed.exp : 0;
+    } catch (_e) {
+      return 0;
     }
   }
 }
@@ -184,20 +206,23 @@ export class SteamAuthService {
     const respBytes = await this.postProtobuf(SteamEndpoints.AUTH_BEGIN_QR, reqWriter.finish(), false);
     const fields = new ProtobufReader(respBytes).readAllFields();
 
+    // CAuthentication_BeginAuthSessionViaQR_Response:
+    // 1 = client_id (uint64), 2 = challenge_url (string), 3 = request_id (bytes), 4 = interval (float)
     const clientIdField = ProtobufReader.findFirst(fields, 1);
-    const reqIdField = ProtobufReader.findFirst(fields, 2);
-    const urlField = ProtobufReader.findFirst(fields, 3);
+    const urlField = ProtobufReader.findFirst(fields, 2);
+    const reqIdField = ProtobufReader.findFirst(fields, 3);
     const intervalField = ProtobufReader.findFirst(fields, 4);
 
     if (clientIdField === null || reqIdField === null || urlField === null) {
       throw new Error('Steam BeginAuthSessionViaQR returned incomplete fields');
     }
 
+    const rawInterval = intervalField !== null ? Math.round(intervalField.asFloat()) : 5;
     const challenge: SteamQrChallenge = {
       clientId: clientIdField.asBigInt().toString(),
       requestIdBase64: Base64Codec.encode(reqIdField.asBytes()),
       challengeUrl: urlField.asString(),
-      intervalSeconds: intervalField !== null ? Math.max(3, intervalField.asNumber()) : 5
+      intervalSeconds: rawInterval >= 3 && rawInterval <= 30 ? rawInterval : 5
     };
     Logger.info('SteamAuth', `Started QR login session clientId=${challenge.clientId}`);
     return challenge;
@@ -286,8 +311,8 @@ export class SteamAuthService {
     Logger.info('SteamAuth', `Submitted Steam Guard code (type=${codeType})`);
   }
 
-  // Poll Auth Session Status until user confirms QR or Guard
-  async pollAuthStatus(clientId: string, requestIdBase64: string): Promise<SteamSession | null> {
+  // Poll Auth Session Status with QR rotation support
+  async pollAuthStatusDetailed(clientId: string, requestIdBase64: string): Promise<SteamAuthPollOutcome> {
     const w = new ProtobufWriter();
     w.writeUint64(1, BigInt(clientId));
     w.writeBytes(2, Base64Codec.decode(requestIdBase64));
@@ -295,29 +320,72 @@ export class SteamAuthService {
     const respBytes = await this.postProtobuf(SteamEndpoints.AUTH_POLL_STATUS, w.finish(), false);
     const fields = new ProtobufReader(respBytes).readAllFields();
 
+    const newClientIdField = ProtobufReader.findFirst(fields, 1);
+    const newChallengeUrl = ProtobufReader.findFirst(fields, 2)?.asString() ?? '';
     const refreshToken = ProtobufReader.findFirst(fields, 3)?.asString() ?? '';
     const accessToken = ProtobufReader.findFirst(fields, 4)?.asString() ?? '';
     const accountName = ProtobufReader.findFirst(fields, 6)?.asString() ?? '';
 
-    if (refreshToken.length === 0) {
-      return null; // Still waiting for confirmation
+    if (refreshToken.length > 0) {
+      const steamId64 = SteamRsaHelper.extractSteamIdFromJwt(refreshToken);
+      const session: SteamSession = {
+        steamId64: steamId64,
+        accountName: accountName,
+        personaName: accountName,
+        avatarUrl: '',
+        refreshToken: refreshToken,
+        accessToken: accessToken.length > 0 ? accessToken : refreshToken,
+        webApiKey: '',
+        loggedInAt: Date.now(),
+        isDemoMode: false
+      };
+      await this.saveSession(session);
+      Logger.info('SteamAuth', `Steam login confirmed for ${accountName} (SteamID=${steamId64})`);
+      return {
+        status: 'authenticated',
+        session: session,
+        newClientId: '',
+        newChallengeUrl: ''
+      };
     }
 
-    const steamId64 = SteamRsaHelper.extractSteamIdFromJwt(refreshToken);
-    const session: SteamSession = {
-      steamId64: steamId64,
-      accountName: accountName,
-      personaName: accountName,
-      avatarUrl: '',
-      refreshToken: refreshToken,
-      accessToken: accessToken.length > 0 ? accessToken : refreshToken,
-      webApiKey: '',
-      loggedInAt: Date.now(),
-      isDemoMode: false
+    if (newChallengeUrl.length > 0) {
+      const rotatedClientId = newClientIdField !== null ? newClientIdField.asBigInt().toString() : clientId;
+      Logger.info('SteamAuth', `QR challenge rotated -> clientId=${rotatedClientId}`);
+      return {
+        status: 'rotated',
+        session: null,
+        newClientId: rotatedClientId,
+        newChallengeUrl: newChallengeUrl
+      };
+    }
+
+    return {
+      status: 'pending',
+      session: null,
+      newClientId: '',
+      newChallengeUrl: ''
     };
-    await this.saveSession(session);
-    Logger.info('SteamAuth', `Steam login confirmed for ${accountName} (SteamID=${steamId64})`);
-    return session;
+  }
+
+  // Poll Auth Session Status until user confirms QR or Guard
+  async pollAuthStatus(clientId: string, requestIdBase64: string): Promise<SteamSession | null> {
+    const outcome = await this.pollAuthStatusDetailed(clientId, requestIdBase64);
+    return outcome.session;
+  }
+
+  // Ensure access_token is valid (auto-refresh if expiring within 2 minutes)
+  async ensureValidAccessToken(session: SteamSession): Promise<string> {
+    if (session.isDemoMode) {
+      return session.accessToken;
+    }
+    const exp = SteamRsaHelper.extractJwtExp(session.accessToken);
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (exp > 0 && exp - nowSec < 120) {
+      Logger.info('SteamAuth', 'Access token near expiry, refreshing via GenerateAccessTokenForApp');
+      return this.refreshAccessToken();
+    }
+    return session.accessToken;
   }
 
   // Refresh short-lived access_token from persistent refresh_token
@@ -336,8 +404,14 @@ export class SteamAuthService {
     const respBytes = await this.postProtobuf(SteamEndpoints.AUTH_GENERATE_TOKEN, w.finish(), false);
     const fields = new ProtobufReader(respBytes).readAllFields();
     const newAccess = ProtobufReader.findFirst(fields, 1)?.asString() ?? '';
+    const newRefresh = ProtobufReader.findFirst(fields, 2)?.asString() ?? '';
     if (newAccess.length > 0) {
       this.currentSession.accessToken = newAccess;
+    }
+    if (newRefresh.length > 0) {
+      this.currentSession.refreshToken = newRefresh;
+    }
+    if (newAccess.length > 0 || newRefresh.length > 0) {
       await this.saveSession(this.currentSession);
     }
     return this.currentSession.accessToken;

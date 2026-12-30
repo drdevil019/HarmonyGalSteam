@@ -27,6 +27,15 @@ public:
 
     static std::vector<uint8_t> DecompressZlibOrGzip(const uint8_t* input, size_t inputLen);
 
+    static std::vector<uint8_t> DecompressLzmaRaw(
+        const uint8_t props[5],
+        const uint8_t* compressed,
+        size_t compressedLen,
+        size_t expectedOutSize
+    );
+
+    static std::vector<uint8_t> UnpackSteamVZip(const uint8_t* input, size_t inputLen);
+
     static std::vector<uint8_t> UnpackSteamManifestZip(const uint8_t* input, size_t inputLen);
 
     static std::vector<uint8_t> DecryptAndDecompressChunk(

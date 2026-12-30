@@ -658,12 +658,24 @@ std::vector<uint8_t> ArchiveReader::ExtractEntry(const std::string& filePath, co
     ArchiveIndex idx = ReadIndex(filePath);
     std::string target = entryPath;
     std::replace(target.begin(), target.end(), '\\', '/');
+    std::string targetLower = target;
+    std::transform(targetLower.begin(), targetLower.end(), targetLower.begin(), ::tolower);
 
     const ArchiveEntry* matched = nullptr;
     for (const auto& e : idx.entries) {
         if (e.path == target) {
             matched = &e;
             break;
+        }
+    }
+    if (matched == nullptr) {
+        for (const auto& e : idx.entries) {
+            std::string ep = e.path;
+            std::transform(ep.begin(), ep.end(), ep.begin(), ::tolower);
+            if (ep == targetLower) {
+                matched = &e;
+                break;
+            }
         }
     }
     if (matched == nullptr) return {};
@@ -744,6 +756,156 @@ std::string ArchiveReader::IndexToJson(const ArchiveIndex& idx) {
     }
     oss << "]}";
     return oss.str();
+}
+
+// Kirikiri TLG5.0 (+ TLG0.0 SDS wrapper) decoder -> 32-bit BGRA BMP bytes for native ArkUI Image display
+std::vector<uint8_t> ArchiveReader::DecodeTlgToBmp(const uint8_t* data, size_t len) {
+    if (data == nullptr || len < 26) {
+        return {};
+    }
+    const uint8_t* p = data;
+    size_t remain = len;
+
+    // Unwrap TLG0.0 SDS header if present
+    if (remain >= 15 && std::memcmp(p, "TLG0.0\x00sds\x1a", 11) == 0) {
+        uint32_t rawLen = ReadLE32(p + 11);
+        p += 15;
+        remain -= 15;
+        if (rawLen > 0 && rawLen < remain) {
+            remain = rawLen;
+        }
+    }
+
+    // Verify TLG5.0\0raw\x1a signature
+    if (remain < 24 || std::memcmp(p, "TLG5.0\x00raw\x1a", 11) != 0) {
+        return {};
+    }
+    uint8_t colors = p[11];
+    if (colors != 3 && colors != 4) {
+        return {};
+    }
+    uint32_t width = ReadLE32(p + 12);
+    uint32_t height = ReadLE32(p + 16);
+    uint32_t blockHeight = ReadLE32(p + 20);
+    if (width == 0 || height == 0 || blockHeight == 0 || width > 8192 || height > 8192) {
+        return {};
+    }
+    uint32_t blockCount = (height + blockHeight - 1) / blockHeight;
+    size_t pos = 24 + static_cast<size_t>(blockCount) * 4;
+    if (pos > remain) {
+        return {};
+    }
+
+    // Allocate 32-bit BGRA pixels (top-down in memory, written top-down with negative height BMP)
+    std::vector<uint8_t> bgra(static_cast<size_t>(width) * height * 4, 255);
+    std::vector<uint8_t> text(4096, 0);
+    uint32_t r = 0;
+
+    auto lzssDecompress = [&](const uint8_t* src, size_t srcLen, uint8_t* dst, size_t dstCap) {
+        size_t sp = 0, dp = 0;
+        uint32_t flags = 0;
+        while (sp < srcLen && dp < dstCap) {
+            if (((flags >>= 1) & 256) == 0) {
+                flags = src[sp++] | 0xFF00u;
+                if (sp >= srcLen) break;
+            }
+            if (flags & 1) {
+                if (sp + 2 > srcLen) break;
+                uint32_t b0 = src[sp++];
+                uint32_t b1 = src[sp++];
+                uint32_t mpos = b0 | ((b1 & 0x0Fu) << 8);
+                uint32_t mlen = ((b1 & 0xF0u) >> 4) + 3;
+                if (mlen == 18 && sp < srcLen) {
+                    mlen += src[sp++];
+                }
+                for (uint32_t k = 0; k < mlen && dp < dstCap; ++k) {
+                    uint8_t c = text[mpos];
+                    mpos = (mpos + 1) & 4095;
+                    dst[dp++] = c;
+                    text[r] = c;
+                    r = (r + 1) & 4095;
+                }
+            } else {
+                uint8_t c = src[sp++];
+                dst[dp++] = c;
+                text[r] = c;
+                r = (r + 1) & 4095;
+            }
+        }
+    };
+
+    std::vector<std::vector<uint8_t>> planeBuf(colors, std::vector<uint8_t>(static_cast<size_t>(width) * blockHeight, 0));
+    std::vector<uint8_t> prevLine(static_cast<size_t>(width) * 4, 0);
+
+    for (uint32_t yBlk = 0; yBlk < height; yBlk += blockHeight) {
+        uint32_t curH = std::min<uint32_t>(blockHeight, height - yBlk);
+        for (uint8_t c = 0; c < colors; ++c) {
+            if (pos + 5 > remain) return {};
+            uint8_t mark = p[pos++];
+            uint32_t blkSize = ReadLE32(p + pos);
+            pos += 4;
+            if (pos + blkSize > remain) return {};
+            size_t need = static_cast<size_t>(width) * curH;
+            if (mark == 0) {
+                lzssDecompress(p + pos, blkSize, planeBuf[c].data(), need);
+            } else {
+                std::memcpy(planeBuf[c].data(), p + pos, std::min<size_t>(blkSize, need));
+            }
+            pos += blkSize;
+        }
+        for (uint32_t y = 0; y < curH; ++y) {
+            uint8_t* dstRow = bgra.data() + static_cast<size_t>(yBlk + y) * width * 4;
+            uint8_t pr = 0, pg = 0, pb = 0, pa = 0;
+            for (uint32_t x = 0; x < width; ++x) {
+                size_t idxPx = static_cast<size_t>(y) * width + x;
+                uint8_t b = planeBuf[0][idxPx];
+                uint8_t g = planeBuf[1][idxPx];
+                uint8_t rv = planeBuf[2][idxPx];
+                uint8_t a = (colors == 4) ? planeBuf[3][idxPx] : 0;
+                b = static_cast<uint8_t>(b + g);
+                rv = static_cast<uint8_t>(rv + g);
+                pb = static_cast<uint8_t>(pb + b);
+                pg = static_cast<uint8_t>(pg + g);
+                pr = static_cast<uint8_t>(pr + rv);
+                pa = static_cast<uint8_t>(pa + a);
+
+                uint8_t fb = static_cast<uint8_t>(prevLine[x * 4 + 0] + pb);
+                uint8_t fg = static_cast<uint8_t>(prevLine[x * 4 + 1] + pg);
+                uint8_t fr = static_cast<uint8_t>(prevLine[x * 4 + 2] + pr);
+                uint8_t fa = (colors == 4) ? static_cast<uint8_t>(prevLine[x * 4 + 3] + pa) : 255;
+
+                prevLine[x * 4 + 0] = fb;
+                prevLine[x * 4 + 1] = fg;
+                prevLine[x * 4 + 2] = fr;
+                prevLine[x * 4 + 3] = fa;
+
+                dstRow[x * 4 + 0] = fb;
+                dstRow[x * 4 + 1] = fg;
+                dstRow[x * 4 + 2] = fr;
+                dstRow[x * 4 + 3] = fa;
+            }
+        }
+    }
+
+    // Wrap into standard 54-byte top-down 32-bit BGRA BMP
+    uint32_t pixelBytes = static_cast<uint32_t>(bgra.size());
+    uint32_t fileBytes = 54 + pixelBytes;
+    std::vector<uint8_t> bmp(fileBytes, 0);
+    bmp[0] = 'B'; bmp[1] = 'M';
+    auto put32 = [&](size_t off, uint32_t v) {
+        bmp[off] = v & 0xFF; bmp[off+1] = (v >> 8) & 0xFF;
+        bmp[off+2] = (v >> 16) & 0xFF; bmp[off+3] = (v >> 24) & 0xFF;
+    };
+    put32(2, fileBytes);
+    put32(10, 54);
+    put32(14, 40);
+    put32(18, width);
+    put32(22, static_cast<uint32_t>(-static_cast<int32_t>(height))); // top-down
+    bmp[26] = 1; // planes
+    bmp[28] = 32; // bpp
+    put32(34, pixelBytes);
+    std::memcpy(bmp.data() + 54, bgra.data(), pixelBytes);
+    return bmp;
 }
 
 } // namespace harmonygal

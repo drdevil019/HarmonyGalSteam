@@ -60,6 +60,38 @@ export class FileUtils {
     fileIo.renameSync(tmpPath, filePath);
   }
 
+  static openRandomWriteFile(filePath: string): fileIo.File {
+    const lastSlash = filePath.lastIndexOf('/');
+    if (lastSlash > 0) {
+      FileUtils.ensureDir(filePath.substring(0, lastSlash));
+    }
+    return fileIo.openSync(
+      filePath,
+      fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC
+    );
+  }
+
+  static writeChunkAtOffset(file: fileIo.File, offset: number, data: Uint8Array): void {
+    const buf = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+    fileIo.writeSync(file.fd, buf, { offset: offset, length: data.byteLength });
+  }
+
+  static closeFileQuietly(file: fileIo.File): void {
+    try {
+      fileIo.closeSync(file);
+    } catch (_e) {
+      // ignore close errors
+    }
+  }
+
+  static renameFile(srcPath: string, destPath: string): void {
+    const lastSlash = destPath.lastIndexOf('/');
+    if (lastSlash > 0) {
+      FileUtils.ensureDir(destPath.substring(0, lastSlash));
+    }
+    fileIo.renameSync(srcPath, destPath);
+  }
+
   static writeTextAtomic(filePath: string, text: string): void {
     FileUtils.writeBytesAtomic(filePath, Utf8Codec.encode(text));
   }
@@ -135,9 +167,32 @@ export class FileUtils {
     return HexCodec.encode(digest.data);
   }
 
+  // Streaming 1 MB chunked SHA-1 so multi-GB .xp3/.rpa archives never OOM on mobile devices
   static async computeFileSha1Hex(filePath: string): Promise<string> {
-    const bytes = FileUtils.readBytes(filePath);
-    return FileUtils.computeSha1Hex(bytes);
+    const stat = fileIo.statSync(filePath);
+    const md = cryptoFramework.createMd('SHA1');
+    if (stat.size === 0) {
+      const digest = await md.digest();
+      return HexCodec.encode(digest.data);
+    }
+    const chunkSize = 1024 * 1024;
+    const buf = new ArrayBuffer(Math.min(chunkSize, stat.size));
+    const file = fileIo.openSync(filePath, fileIo.OpenMode.READ_ONLY);
+    try {
+      let readTotal = 0;
+      while (readTotal < stat.size) {
+        const readLen = fileIo.readSync(file.fd, buf);
+        if (readLen <= 0) {
+          break;
+        }
+        await md.update({ data: new Uint8Array(buf, 0, readLen) });
+        readTotal += readLen;
+      }
+    } finally {
+      fileIo.closeSync(file);
+    }
+    const digest = await md.digest();
+    return HexCodec.encode(digest.data);
   }
 
   static formatBytes(bytes: number): string {

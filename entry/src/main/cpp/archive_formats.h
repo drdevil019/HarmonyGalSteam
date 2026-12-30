@@ -38,6 +38,7 @@ public:
     static std::vector<uint8_t> ExtractEntry(const std::string& filePath, const std::string& entryPath);
     static int ExtractAll(const std::string& filePath, const std::string& outputDir);
     static std::string IndexToJson(const ArchiveIndex& idx);
+    static std::vector<uint8_t> DecodeTlgToBmp(const uint8_t* data, size_t len);
 };
 
 } // namespace harmonygal

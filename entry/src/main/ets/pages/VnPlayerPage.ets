@@ -9,6 +9,7 @@ import { Utf8Codec } from '../common/ProtobufCodec';
 import { RuntimePreferences, VnBacklogEntry, VnChoiceOption, VnSaveSlot, VnSceneState } from '../model/GalgameModels';
 import { SteamGame } from '../model/SteamModels';
 import { SaveBridgeManager } from '../runtime/SaveBridgeManager';
+import { VnAssetResolver } from '../runtime/VnAssetResolver';
 import { VnRuntimeVm } from '../runtime/VnScriptEngine';
 import { SteamAuthService } from '../steam/SteamAuthService';
 import galEngine from 'libgalengine.so';
@@ -33,8 +34,16 @@ struct VnPlayerPage {
   @State saveModalMode: string = 'save'; // 'save' | 'load'
   @State saveSlots: VnSaveSlot[] = [];
   @State cloudSyncBadge: string = '☁ 就绪';
+  @State bgImageSrc: string | Resource = $rawfile('vn_assets/bg_sakura_evening.png');
+  @State leftSpriteSrc: string | Resource | null = null;
+  @State centerSpriteSrc: string | Resource | null = null;
+  @State rightSpriteSrc: string | Resource | null = null;
+  @State visualSourceLabel: string = '高清 CG 引擎';
+  @State bgFadeOpacity: number = 1.0;
 
   private vm: VnRuntimeVm | null = null;
+  private resolver: VnAssetResolver | null = null;
+  private lastBgKey: string = '';
   private autoTimer: number = -1;
   private startedAtMs: number = Date.now();
 
@@ -79,38 +88,30 @@ struct VnPlayerPage {
     if (this.game === null) {
       return;
     }
+    const ctx = getContext(this) as common.UIAbilityContext;
+    this.resolver = new VnAssetResolver(this.game.appId, this.game.installPath, ctx.cacheDir);
+
     let scriptText = '';
     let scriptName = 'first.ks';
 
-    // 1. Check local sandbox downloaded script file
-    if (entryFile.length > 0 && !this.game.installPath.startsWith('rawfile://')) {
-      const fullPath = `${this.game.installPath}/${entryFile}`;
-      if (FileUtils.exists(fullPath)) {
-        if (entryFile.toLowerCase().endsWith('.xp3') || entryFile.toLowerCase().endsWith('.rpa') || entryFile.toLowerCase().endsWith('.nsa')) {
-          // Inspect archive via native C++17 NAPI reader and extract first script
-          const idxJson = galEngine.inspectArchive(fullPath);
-          Logger.info('VnPlayer', `Native archive inspect: ${idxJson.substring(0, 180)}`);
-          const firstBuf = galEngine.extractArchiveEntry(fullPath, 'first.ks');
-          if (firstBuf.byteLength > 0) {
-            scriptText = Utf8Codec.decode(new Uint8Array(firstBuf));
-          }
-        } else {
-          scriptText = FileUtils.readText(fullPath);
-          scriptName = entryFile;
-        }
-      }
+    // 1. Discover real sandbox / archive script via VnAssetResolver
+    const discovered = this.resolver.discoverEntryScript(entryFile, this.game.zhName);
+    if (discovered !== null) {
+      scriptText = discovered.scriptText;
+      scriptName = discovered.scriptName;
+      this.visualSourceLabel = discovered.sourceLabel;
     }
 
-    // 2. Load built-in rawfile Kirikiri KAG3 scenario if sandbox script absent
+    // 2. Fallback to built-in rawfile Kirikiri KAG3 scenario if sandbox script absent
     if (scriptText.trim().length === 0) {
       try {
-        const ctx = getContext(this) as common.UIAbilityContext;
         const rawBytes = ctx.resourceManager.getRawFileContentSync('sample_vn/9999001/first.ks');
         scriptText = Utf8Codec.decode(rawBytes);
         scriptName = 'first.ks';
+        this.visualSourceLabel = '内置高清演示引擎';
       } catch (err) {
         Logger.warn('VnPlayer', `Rawfile load fallback: ${String(err)}`);
-        scriptText = `*start\n[bg storage="bg_sakura_evening"]\n【系统】「《${this.game.zhName}》已启动。请确认游戏目录包含 .ks / .rpy / 0.txt 或有效 .xp3/.rpa 档案。」[p]\n[end]`;
+        scriptText = `*start\n[bg storage="bg_shrine_autumn"]\n[chara_show name="murasame" slot="center" storage="chara_murasame"]\n【系统】「《${this.game.zhName}》已启动。请确认游戏目录包含 .ks / .rpy / 0.txt 或有效 .xp3/.rpa 档案。」[p]\n[end]`;
       }
     }
 
@@ -121,18 +122,35 @@ struct VnPlayerPage {
     this.refreshSlots();
   }
 
-  private advanceScene(): void {
-    if (this.vm === null) {
-      return;
+  private syncSceneVisuals(next: VnSceneState): void {
+    if (this.resolver !== null) {
+      if (next.backgroundAsset !== this.lastBgKey) {
+        this.lastBgKey = next.backgroundAsset;
+        this.bgFadeOpacity = 0.55;
+        this.bgImageSrc = this.resolver.resolveBackground(next.backgroundAsset);
+        animateTo({ duration: 280, curve: Curve.EaseOut }, () => {
+          this.bgFadeOpacity = 1.0;
+        });
+      }
+      this.leftSpriteSrc = this.resolver.resolveSprite(next.leftSprite);
+      this.centerSpriteSrc = this.resolver.resolveSprite(next.centerSprite);
+      this.rightSpriteSrc = this.resolver.resolveSprite(next.rightSprite);
     }
-    const next = this.vm.step();
-    this.scene = this.vm.exportSnapshot();
     galEngine.setVnSceneVisual(
       next.backgroundAsset,
       next.leftSprite,
       next.centerSprite,
       next.rightSprite
     );
+  }
+
+  private advanceScene(): void {
+    if (this.vm === null) {
+      return;
+    }
+    const next = this.vm.step();
+    this.scene = this.vm.exportSnapshot();
+    this.syncSceneVisuals(next);
     if (next.finished || next.activeChoices.length > 0) {
       this.stopAutoSkip();
     }
@@ -144,12 +162,7 @@ struct VnPlayerPage {
     }
     const next = this.vm.selectChoice(index);
     this.scene = this.vm.exportSnapshot();
-    galEngine.setVnSceneVisual(
-      next.backgroundAsset,
-      next.leftSprite,
-      next.centerSprite,
-      next.rightSprite
-    );
+    this.syncSceneVisuals(next);
   }
 
   private toggleAuto(): void {
@@ -239,19 +252,14 @@ struct VnPlayerPage {
     }
     const restored = this.vm.restoreSnapshot(loaded.sceneState);
     this.scene = this.vm.exportSnapshot();
-    galEngine.setVnSceneVisual(
-      restored.backgroundAsset,
-      restored.leftSprite,
-      restored.centerSprite,
-      restored.rightSprite
-    );
+    this.syncSceneVisuals(restored);
     this.showSaveModal = false;
     promptAction.showToast({ message: `已读取槽位 ${slotId + 1}` });
   }
 
   build() {
     Stack({ alignContent: Alignment.Bottom }) {
-      // Layer 1: Native C++17 OpenGL ES 3.0 Visual Novel Canvas
+      // Layer 1: Native C++17 OpenGL ES 3.0 Atmospheric Shader Backdrop
       XComponent({
         id: 'vn_surface',
         type: XComponentType.SURFACE,
@@ -259,6 +267,14 @@ struct VnPlayerPage {
       })
         .width('100%')
         .height('100%')
+
+      // Layer 2: Fullscreen Visual Novel Background CG (Real Steam/XP3/RPA/TLG or High-Res Anime CG)
+      Image(this.bgImageSrc)
+        .width('100%')
+        .height('100%')
+        .objectFit(ImageFit.Cover)
+        .opacity(this.bgFadeOpacity)
+        .interpolation(ImageInterpolation.High)
         .onTouch((event: TouchEvent) => {
           if (event.touches.length > 0 && event.type === TouchType.Down) {
             const t = event.touches[0];
@@ -271,21 +287,55 @@ struct VnPlayerPage {
           }
         })
 
-      // Layer 2: Character Sprite Presence Overlay (hidden during choice prompt to prevent visual overlap)
-      if (this.scene !== null && this.scene.centerSprite.length > 0 && this.scene.activeChoices.length === 0) {
-        Column({ space: 6 }) {
-          Text('✦')
-            .fontSize(42)
-            .fontColor('#FFE2F0')
-          Text(this.scene.speaker || this.scene.centerSprite)
-            .fontSize(14)
-            .fontWeight(FontWeight.Bold)
-            .fontColor('#FFFFFF')
-            .backgroundColor('#660F111A')
-            .padding({ left: 12, right: 12, top: 4, bottom: 4 })
-            .borderRadius(999)
+      // Layer 3: Multi-Slot Anime Character Sprite (Tachie) Stage
+      if (this.scene !== null) {
+        Row() {
+          // Left Character Slot
+          Column() {
+            if (this.leftSpriteSrc !== null) {
+              Image(this.leftSpriteSrc)
+                .height('92%')
+                .objectFit(ImageFit.Contain)
+                .interpolation(ImageInterpolation.High)
+            }
+          }
+          .layoutWeight(1)
+          .height('100%')
+          .justifyContent(FlexAlign.End)
+          .alignItems(HorizontalAlign.Center)
+
+          // Center Character Slot
+          Column() {
+            if (this.centerSpriteSrc !== null) {
+              Image(this.centerSpriteSrc)
+                .height('96%')
+                .objectFit(ImageFit.Contain)
+                .interpolation(ImageInterpolation.High)
+            }
+          }
+          .layoutWeight(1.2)
+          .height('100%')
+          .justifyContent(FlexAlign.End)
+          .alignItems(HorizontalAlign.Center)
+
+          // Right Character Slot
+          Column() {
+            if (this.rightSpriteSrc !== null) {
+              Image(this.rightSpriteSrc)
+                .height('92%')
+                .objectFit(ImageFit.Contain)
+                .interpolation(ImageInterpolation.High)
+            }
+          }
+          .layoutWeight(1)
+          .height('100%')
+          .justifyContent(FlexAlign.End)
+          .alignItems(HorizontalAlign.Center)
         }
-        .margin({ bottom: 170 })
+        .width('100%')
+        .height('92%')
+        .padding({ left: 24, right: 24 })
+        .opacity(this.scene.activeChoices.length > 0 ? 0.55 : 1.0)
         .hitTestBehavior(HitTestMode.None)
       }
 
@@ -323,10 +373,10 @@ struct VnPlayerPage {
             .fontColor('#FFFFFF')
             .onClick(() => router.back())
 
-          Text(`${this.game?.zhName ?? 'Galgame'} · ${this.scene?.backgroundAsset ?? ''}`)
+          Text(`${this.game?.zhName ?? 'Galgame'} · ${this.visualSourceLabel}`)
             .fontSize(12)
             .fontColor('#DCE3FF')
-            .backgroundColor('#88131726')
+            .backgroundColor('#99131726')
             .padding({ left: 10, right: 10, top: 5, bottom: 5 })
             .borderRadius(8)
 

@@ -131,8 +131,12 @@ export class SteamManifestParser {
       } else if (f.fieldNumber === 3) {
         flags = f.asNumber();
       } else if (f.fieldNumber === 4) {
-        fileSha1Hex = HexCodec.encode(f.asBytes());
+        // sha_filename (20-byte SHA-1 of lowercase filename)
       } else if (f.fieldNumber === 5) {
+        // sha_content (20-byte SHA-1 of uncompressed file content)
+        fileSha1Hex = HexCodec.encode(f.asBytes());
+      } else if (f.fieldNumber === 6) {
+        // repeated ChunkData chunks = 6
         chunks.push(SteamManifestParser.parseChunkData(f.asBytes()));
       } else if (f.fieldNumber === 7) {
         linkTarget = f.asString();

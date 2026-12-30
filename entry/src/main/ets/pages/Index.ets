@@ -61,6 +61,11 @@ struct Index {
     if (latest !== null && (this.session === null || latest.steamId64 !== this.session.steamId64)) {
       this.session = latest;
       this.refreshLibrary();
+      return;
+    }
+    const storedLib = AppStorage.get<SteamGame[]>(AppStorageKeys.LIBRARY);
+    if (storedLib !== undefined && storedLib.length > 0) {
+      this.games = storedLib.slice();
     }
   }
 

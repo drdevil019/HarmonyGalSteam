@@ -49,14 +49,26 @@ struct LoginPage {
 
   private startPolling(clientId: string, requestIdBase64: string, intervalSec: number): void {
     this.stopPolling();
+    let activeClientId = clientId;
     this.pollTimer = setInterval(async () => {
       try {
-        const session = await SteamAuthService.getInstance().pollAuthStatus(clientId, requestIdBase64);
-        if (session !== null) {
+        const outcome = await SteamAuthService.getInstance().pollAuthStatusDetailed(activeClientId, requestIdBase64);
+        if (outcome.status === 'authenticated' && outcome.session !== null) {
           this.stopPolling();
-          AppStorage.setOrCreate(AppStorageKeys.SESSION, session);
-          promptAction.showToast({ message: `Steam 登录成功：${session.accountName}` });
+          AppStorage.setOrCreate(AppStorageKeys.SESSION, outcome.session);
+          promptAction.showToast({ message: `Steam 登录成功：${outcome.session.accountName}` });
           router.back();
+        } else if (outcome.status === 'rotated' && outcome.newChallengeUrl.length > 0) {
+          activeClientId = outcome.newClientId;
+          if (this.qrChallenge !== null) {
+            this.qrChallenge = {
+              clientId: activeClientId,
+              requestIdBase64: requestIdBase64,
+              challengeUrl: outcome.newChallengeUrl,
+              intervalSeconds: this.qrChallenge.intervalSeconds
+            };
+            this.statusMessage = '二维码已自动刷新，请使用手机 Steam App 扫码确认';
+          }
         }
       } catch (err) {
         Logger.warn('LoginPage', `Poll warning: ${String(err)}`);

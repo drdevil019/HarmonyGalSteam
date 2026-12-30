@@ -41,3 +41,5 @@ export const playNativeAudio: (
 export const stopNativeAudio: (channel: string) => void;
 
 export const loadExternalEnginePlugin: (soPath: string, gameDir: string) => boolean;
+
+export const decodeTlgToBmp: (tlgBytes: ArrayBuffer) => ArrayBuffer;

@@ -160,6 +160,16 @@ export class ProtobufField {
     return Number(this.varintValue);
   }
 
+  asFloat(): number {
+    if (this.wireType === 5) {
+      const buf = new ArrayBuffer(4);
+      const view = new DataView(buf);
+      view.setUint32(0, this.fixed32Value >>> 0, true);
+      return view.getFloat32(0, true);
+    }
+    return this.asNumber();
+  }
+
   asBigInt(): bigint {
     if (this.wireType === 1) {
       return this.fixed64Value;

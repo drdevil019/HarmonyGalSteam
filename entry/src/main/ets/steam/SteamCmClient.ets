@@ -9,6 +9,7 @@ import { SteamSession } from '../model/SteamModels';
 import {
   DecodedCmPacket,
   ParsedDepotKeyResponse,
+  ParsedPicsAccessToken,
   ParsedPicsAppInfo,
   SteamCmFramer,
   SteamProtoHeader
@@ -97,10 +98,35 @@ export class SteamCmClient {
     if (this.isLoggedOn()) {
       return true;
     }
+    if (session.steamId64.trim().length === 0) {
+      throw new Error('Steam session missing SteamID64, please sign in again');
+    }
 
     const endpoints = await this.discoverCmEndpoints();
-    const targetUrl = endpoints[0];
     this.steamId = BigInt(session.steamId64);
+
+    // Try up to 5 WebSocket CM endpoints for resilient connectivity
+    const maxAttempts = Math.min(5, endpoints.length);
+    let lastErr: Error = new Error('No Steam CM endpoints available');
+    for (let i = 0; i < maxAttempts; i++) {
+      const targetUrl = endpoints[i];
+      try {
+        Logger.info('SteamCM', `Connecting CM attempt ${i + 1}/${maxAttempts}: ${targetUrl}`);
+        const ok = await this.connectSingleEndpoint(targetUrl, session);
+        if (ok) {
+          return true;
+        }
+      } catch (err) {
+        lastErr = err instanceof Error ? err : new Error(String(err));
+        Logger.warn('SteamCM', `CM endpoint ${targetUrl} failed: ${lastErr.message}`);
+        this.disconnect();
+      }
+    }
+    throw lastErr;
+  }
+
+  private connectSingleEndpoint(targetUrl: string, session: SteamSession): Promise<boolean> {
+    this.disconnect();
     this.ws = webSocket.createWebSocket();
 
     return new Promise<boolean>((resolve, reject) => {
@@ -108,13 +134,32 @@ export class SteamCmClient {
         reject(new Error('Failed to create HarmonyOS WebSocket'));
         return;
       }
+      let settled = false;
+      const finishResolve = (ok: boolean): void => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(connectTimer);
+          resolve(ok);
+        }
+      };
+      const finishReject = (err: Error): void => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(connectTimer);
+          reject(err);
+        }
+      };
+
+      const connectTimer = setTimeout(() => {
+        finishReject(new Error(`Steam CM connect timeout (${targetUrl})`));
+      }, 15000);
 
       this.ws.on('open', () => {
         this.connected = true;
         Logger.info('SteamCM', `Connected to Steam CM ${targetUrl}`);
         this.sendClientLogon(session)
-          .then((ok: boolean) => resolve(ok))
-          .catch((e: Error) => reject(e));
+          .then((ok: boolean) => finishResolve(ok))
+          .catch((e: Error) => finishReject(e));
       });
 
       this.ws.on('message', (_err, value: string | ArrayBuffer) => {
@@ -128,26 +173,30 @@ export class SteamCmClient {
         this.loggedOn = false;
         this.stopHeartbeat();
         Logger.warn('SteamCM', 'Steam CM socket closed');
+        if (!settled) {
+          finishReject(new Error('Steam CM closed before logon completed'));
+        }
       });
 
       this.ws.on('error', (err) => {
         Logger.error('SteamCM', `WebSocket error: ${JSON.stringify(err)}`);
         if (!this.loggedOn) {
-          reject(new Error(`Steam CM error: ${JSON.stringify(err)}`));
+          finishReject(new Error(`Steam CM error: ${JSON.stringify(err)}`));
         }
       });
 
       this.ws.connect(targetUrl).catch((err: Error) => {
-        reject(err);
+        finishReject(err);
       });
     });
   }
 
   private async sendClientLogon(session: SteamSession): Promise<boolean> {
     const jobId = this.nextJobId();
+    const token = session.refreshToken.length > 0 ? session.refreshToken : session.accessToken;
     const body = SteamCmFramer.buildClientLogonBody(
       session.accountName,
-      session.refreshToken,
+      token,
       'HarmonyGalSteam'
     );
     const header: SteamProtoHeader = {
@@ -162,7 +211,8 @@ export class SteamCmClient {
     if (resp.emsg === SteamEMsg.CLIENT_LOGON_RESPONSE) {
       const fields = new ProtobufReader(resp.body).readAllFields();
       const eresult = ProtobufReader.findFirst(fields, 1)?.asNumber() ?? 2;
-      const hbSec = ProtobufReader.findFirst(fields, 2)?.asNumber() ?? 30;
+      const hbField = ProtobufReader.findFirst(fields, 3) ?? ProtobufReader.findFirst(fields, 2);
+      const hbSec = hbField !== null ? hbField.asNumber() : 30;
       if (eresult === 1) {
         this.loggedOn = true;
         this.clientSessionId = resp.header.clientSessionId;
@@ -279,9 +329,29 @@ export class SteamCmClient {
     });
   }
 
-  async requestAppInfo(appIds: number[]): Promise<ParsedPicsAppInfo[]> {
+  async requestPicsAccessTokens(appIds: number[]): Promise<Map<number, bigint>> {
     const jobId = this.nextJobId();
-    const body = SteamCmFramer.buildPicsAppInfoRequestBody(appIds);
+    const body = SteamCmFramer.buildPicsAccessTokenRequestBody(appIds);
+    const header: SteamProtoHeader = {
+      steamId: this.steamId,
+      clientSessionId: this.clientSessionId,
+      jobIdSource: jobId,
+      jobIdTarget: 0n,
+      targetJobName: '',
+      eresult: 0
+    };
+    const resp = await this.sendAndWait(SteamEMsg.CLIENT_PICS_ACCESS_TOKEN_REQUEST, header, body, 15000);
+    const list: ParsedPicsAccessToken[] = SteamCmFramer.parsePicsAccessTokenResponse(resp.body);
+    const map = new Map<number, bigint>();
+    for (let i = 0; i < list.length; i++) {
+      map.set(list[i].appId, list[i].accessToken);
+    }
+    return map;
+  }
+
+  async requestAppInfo(appIds: number[], accessToken: bigint = 0n): Promise<ParsedPicsAppInfo[]> {
+    const jobId = this.nextJobId();
+    const body = SteamCmFramer.buildPicsAppInfoRequestBody(appIds, accessToken);
     const header: SteamProtoHeader = {
       steamId: this.steamId,
       clientSessionId: this.clientSessionId,
@@ -307,6 +377,34 @@ export class SteamCmClient {
     };
     const resp = await this.sendAndWait(SteamEMsg.CLIENT_GET_DEPOT_DECRYPTION_KEY, header, body, 15000);
     return SteamCmFramer.parseGetDepotKeyResponse(resp.body);
+  }
+
+  // Authenticated Steam ServiceMethod RPC over CM WebSocket (EMsg 151 -> 147)
+  async callServiceMethod(methodName: string, body: Uint8Array, timeoutMs: number = 15000): Promise<DecodedCmPacket> {
+    const jobId = this.nextJobId();
+    const header: SteamProtoHeader = {
+      steamId: this.steamId,
+      clientSessionId: this.clientSessionId,
+      jobIdSource: jobId,
+      jobIdTarget: 0n,
+      targetJobName: methodName,
+      eresult: 0
+    };
+    return this.sendAndWait(SteamEMsg.SERVICE_METHOD_CALL_FROM_CLIENT, header, body, timeoutMs);
+  }
+
+  async requestManifestRequestCode(
+    appId: number,
+    depotId: number,
+    manifestGid: string,
+    appBranch: string = 'public'
+  ): Promise<string> {
+    const body = SteamCmFramer.buildManifestRequestCodeBody(appId, depotId, manifestGid, appBranch);
+    const resp = await this.callServiceMethod('ContentServerDirectory.GetManifestRequestCode#1', body, 15000);
+    if (resp.header.eresult !== 0 && resp.header.eresult !== 1) {
+      Logger.warn('SteamCM', `GetManifestRequestCode EResult=${resp.header.eresult} for depot=${depotId}`);
+    }
+    return SteamCmFramer.parseManifestRequestCodeResponse(resp.body);
   }
 
   disconnect(): void {

@@ -25,6 +25,7 @@ struct GameDetailPage {
   @State achievements: SteamAchievement[] = [];
   @State currentTask: DownloadTask | null = null;
   @State busy: boolean = false;
+  @State statusNotice: string = '';
 
   aboutToAppear(): void {
     const params = router.getParams() as GameDetailParams | undefined;
@@ -79,8 +80,22 @@ struct GameDetailPage {
     this.achievements = await SteamLibraryService.getInstance().fetchAchievements(session, this.game.appId);
   }
 
+  private syncGameInstalledIntoStore(updatedGame: SteamGame): void {
+    const existing = AppStorage.get<SteamGame[]>(AppStorageKeys.LIBRARY);
+    if (existing !== undefined) {
+      const nextList = existing.slice();
+      for (let i = 0; i < nextList.length; i++) {
+        if (nextList[i].appId === updatedGame.appId) {
+          nextList[i] = updatedGame;
+          break;
+        }
+      }
+      AppStorage.setOrCreate(AppStorageKeys.LIBRARY, nextList);
+    }
+  }
+
   private async startDownloadToPhone(): Promise<void> {
-    if (this.game === null) {
+    if (this.game === null || this.busy) {
       return;
     }
     let session = SteamAuthService.getInstance().getSession();
@@ -89,10 +104,18 @@ struct GameDetailPage {
       AppStorage.setOrCreate(AppStorageKeys.SESSION, session);
     }
     this.busy = true;
+    this.statusNotice = session.isDemoMode
+      ? '正在将内置视觉小说测试包写入手机沙盒...'
+      : '正在连接 Steam CM 服务器、校验 PICS 令牌并拉取 Depot 清单...';
     const targetGame = this.game;
     const downloader = SteamDepotDownloader.getInstance();
     const task = await downloader.downloadGameToPhone(session, targetGame.appId, targetGame.zhName, (updated: DownloadTask) => {
       this.currentTask = updated;
+      if (updated.status === 'fetching_manifest') {
+        this.statusNotice = '正在向 Steam 请求加密 Manifest 与 Depot 密钥...';
+      } else if (updated.status === 'downloading') {
+        this.statusNotice = `正在下载分片 ${updated.completedChunks}/${Math.max(1, updated.totalChunks)} · ${FileUtils.formatBytes(updated.downloadedBytes)} / ${FileUtils.formatBytes(updated.totalBytes)}`;
+      }
       const list = this.downloads.slice();
       const idx = list.findIndex((t: DownloadTask) => t.taskId === updated.taskId);
       if (idx >= 0) {
@@ -109,10 +132,67 @@ struct GameDetailPage {
       targetGame.installPath = task.targetDir;
       targetGame.installedSizeBytes = Math.max(task.downloadedBytes, 65536);
       this.game = targetGame;
+      this.statusNotice = `✅ 已下载到手机沙盒（${FileUtils.formatBytes(targetGame.installedSizeBytes)}），点击「立即游玩」即可进入全屏画面！`;
+      this.syncGameInstalledIntoStore(targetGame);
       this.analyzeInstalledEngine();
       promptAction.showToast({ message: `《${targetGame.zhName}》已下载到手机，可点击立即游玩！` });
     } else {
+      this.statusNotice = `❌ Steam 下载失败：${task.errorMessage || task.status}\n提示：若当前 Steam 账号未购买此游戏或网络受限，可点击下方「安装离线剧情测试包」或通过「PC Companion」从电脑同步。`;
       promptAction.showToast({ message: `下载未完成：${task.errorMessage || task.status}` });
+    }
+  }
+
+  private async installOfflineDemoPackage(): Promise<void> {
+    if (this.game === null || this.busy) {
+      return;
+    }
+    this.busy = true;
+    this.statusNotice = `正在为《${this.game.zhName}》写入高清和风/校园视觉小说测试包...`;
+    const targetGame = this.game;
+    const task = await SteamDepotDownloader.getInstance().stageOfflineDemoPackage(
+      targetGame.appId,
+      targetGame.zhName,
+      (updated: DownloadTask) => {
+        this.currentTask = updated;
+      }
+    );
+    this.busy = false;
+    if (task.status === 'completed') {
+      targetGame.installedOnPhone = true;
+      targetGame.installPath = task.targetDir;
+      targetGame.installedSizeBytes = Math.max(task.downloadedBytes, 65536);
+      this.game = targetGame;
+      this.statusNotice = '✅ 离线高清测试包已就绪，点击「立即游玩」体验完整立绘与场景画面！';
+      this.syncGameInstalledIntoStore(targetGame);
+      this.analyzeInstalledEngine();
+      promptAction.showToast({ message: `《${targetGame.zhName}》测试包已安装！` });
+    }
+  }
+
+  private async pullFromCompanion(): Promise<void> {
+    if (this.game === null || this.busy) {
+      return;
+    }
+    this.busy = true;
+    const targetDir = this.game.installPath.length > 0 && !this.game.installPath.startsWith('rawfile://')
+      ? this.game.installPath
+      : SteamDepotDownloader.getInstance().getGameDir(this.game.appId);
+    this.statusNotice = '正在从 PC Companion 局域网伴侣拉取游戏脚本与资产...';
+    const ok = await CompatLayerAdapter.getInstance().pullCompanionScenarioBundle(
+      this.game.appId,
+      targetDir
+    );
+    this.busy = false;
+    if (ok) {
+      this.game.installedOnPhone = true;
+      this.game.installPath = targetDir;
+      this.statusNotice = '✅ 已通过 PC Companion 成功同步到手机沙盒！';
+      this.syncGameInstalledIntoStore(this.game);
+      this.analyzeInstalledEngine();
+      promptAction.showToast({ message: '已从 PC Companion 同步成功！' });
+    } else {
+      this.statusNotice = '⚠ 未连接到 PC Companion，请先在「设置」中配置电脑端局域网 IP 并启动 companion/harmony_gal_companion.py。';
+      promptAction.showToast({ message: 'PC Companion 连接失败' });
     }
   }
 
@@ -266,7 +346,7 @@ struct GameDetailPage {
             }
             .width('100%')
 
-            if (this.currentTask !== null && this.currentTask.status === 'downloading') {
+            if (this.currentTask !== null && (this.currentTask.status === 'downloading' || this.currentTask.status === 'fetching_manifest')) {
               Progress({
                 value: this.currentTask.downloadedBytes,
                 total: Math.max(1, this.currentTask.totalBytes),
@@ -274,6 +354,42 @@ struct GameDetailPage {
               })
                 .width('100%')
                 .color('#7C5CFF')
+            }
+
+            if (this.statusNotice.length > 0) {
+              Text(this.statusNotice)
+                .width('100%')
+                .fontSize(12)
+                .lineHeight(18)
+                .fontColor(this.statusNotice.startsWith('❌') ? '#FF8EA8' : '#C9D5FF')
+                .padding(12)
+                .backgroundColor('#181C2B')
+                .borderRadius(12)
+                .border({ width: 1, color: this.statusNotice.startsWith('❌') ? '#66FF5E7E' : '#2D3554' })
+            }
+
+            // Secondary offline demo & PC Companion sync row
+            if (!this.game.installedOnPhone || this.statusNotice.startsWith('❌')) {
+              Row({ space: 10 }) {
+                Button('🎭 安装离线测试包')
+                  .layoutWeight(1)
+                  .height(36)
+                  .fontSize(12)
+                  .backgroundColor('#252C48')
+                  .fontColor('#E4E8F7')
+                  .borderRadius(10)
+                  .onClick(() => this.installOfflineDemoPackage())
+
+                Button('🖥 PC Companion 拉取')
+                  .layoutWeight(1)
+                  .height(36)
+                  .fontSize(12)
+                  .backgroundColor('#1E2A44')
+                  .fontColor('#9EC0FF')
+                  .borderRadius(10)
+                  .onClick(() => this.pullFromCompanion())
+              }
+              .width('100%')
             }
 
             // Engine Compatibility Report Card

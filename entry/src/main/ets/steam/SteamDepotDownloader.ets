@@ -16,8 +16,11 @@ import {
   SteamDepotInfo,
   SteamSession
 } from '../model/SteamModels';
+import { SteamAuthService } from './SteamAuthService';
 import { SteamCmClient } from './SteamCmClient';
+import { SteamCmFramer } from './SteamCmFramer';
 import { SteamManifestParser } from './SteamManifestParser';
+import { Base64Codec, ProtobufReader } from '../common/ProtobufCodec';
 import galEngine from 'libgalengine.so';
 
 interface SteamContentServerItem {
@@ -62,14 +65,19 @@ export class SteamDepotDownloader {
     this.sandboxFilesDir = filesDir;
   }
 
+  getGameDir(appId: number): string {
+    return `${this.sandboxFilesDir}/games/${appId}`;
+  }
+
   pauseTask(taskId: string): void {
     this.pausedTasks.add(taskId);
   }
 
-  async resolveCdnBaseUrl(): Promise<string> {
+  async resolveCdnBaseUrls(): Promise<string[]> {
     const req = http.createHttp();
+    const urls: string[] = [];
     try {
-      const url = `${SteamEndpoints.CONTENT_SERVERS}?cell_id=0&max_servers=8`;
+      const url = `${SteamEndpoints.CONTENT_SERVERS}?cell_id=0&max_servers=12`;
       const resp = await req.request(url, {
         method: http.RequestMethod.GET,
         expectDataType: http.HttpDataType.STRING,
@@ -81,32 +89,78 @@ export class SteamDepotDownloader {
       for (let i = 0; i < servers.length; i++) {
         const s = servers[i];
         if (s.type === 'SteamCache' || s.type === 'CDN') {
+          const host = s.vhost || s.host;
+          if (host.length === 0) {
+            continue;
+          }
           const scheme = s.https_support === 'unavailable' ? 'http' : 'https';
-          return `${scheme}://${s.vhost || s.host}`;
+          const candidate = `${scheme}://${host}`;
+          if (!urls.includes(candidate)) {
+            urls.push(candidate);
+          }
         }
       }
-      return SteamEndpoints.CDN_FALLBACK_HOST;
     } catch (_err) {
-      return SteamEndpoints.CDN_FALLBACK_HOST;
+      // Fallback below
     } finally {
       req.destroy();
     }
+    if (!urls.includes(SteamEndpoints.CDN_FALLBACK_HOST)) {
+      urls.push(SteamEndpoints.CDN_FALLBACK_HOST);
+    }
+    urls.push('https://fastly.cdn.steampipe.steamcontent.com');
+    return urls;
   }
 
-  async fetchManifestRequestCode(appId: number, depotId: number, manifestGid: string): Promise<string> {
+  async resolveCdnBaseUrl(): Promise<string> {
+    const urls = await this.resolveCdnBaseUrls();
+    return urls[0];
+  }
+
+  async fetchManifestRequestCode(
+    session: SteamSession,
+    appId: number,
+    depotId: number,
+    manifestGid: string
+  ): Promise<string> {
+    // Primary path: Authenticated Steam CM ServiceMethod ContentServerDirectory.GetManifestRequestCode#1
+    try {
+      const cm = SteamCmClient.getInstance();
+      if (cm.isLoggedOn()) {
+        const cmCode = await cm.requestManifestRequestCode(appId, depotId, manifestGid, 'public');
+        if (cmCode !== '0' && cmCode.length > 0) {
+          Logger.info('SteamDepot', `Got ManifestRequestCode via CM for depot ${depotId}`);
+          return cmCode;
+        }
+      }
+    } catch (cmErr) {
+      Logger.warn('SteamDepot', `CM GetManifestRequestCode fallback to Web API: ${String(cmErr)}`);
+    }
+
+    // Secondary path: Authenticated IContentServerDirectoryService/GetManifestRequestCode/v1 with protobuf + access_token
     const req = http.createHttp();
     try {
+      const token = await SteamAuthService.getInstance().ensureValidAccessToken(session);
+      const bodyBytes = SteamCmFramer.buildManifestRequestCodeBody(appId, depotId, manifestGid, 'public');
+      const b64 = encodeURIComponent(Base64Codec.encode(bodyBytes));
       const url =
-        `${SteamEndpoints.MANIFEST_REQUEST_CODE}?app_id=${appId}&depot_id=${depotId}` +
-        `&manifest_id=${manifestGid}&app_branch=public`;
+        `${SteamEndpoints.MANIFEST_REQUEST_CODE}?access_token=${encodeURIComponent(token)}` +
+        `&input_protobuf_encoded=${b64}`;
       const resp = await req.request(url, {
         method: http.RequestMethod.GET,
-        expectDataType: http.HttpDataType.STRING,
+        header: { 'Accept': 'application/octet-stream' },
+        expectDataType: http.HttpDataType.ARRAY_BUFFER,
         connectTimeout: 10000,
-        readTimeout: 10000
+        readTimeout: 12000
       });
-      const parsed: ManifestCodeResponse = JSON.parse(resp.result as string) as ManifestCodeResponse;
-      return parsed.response?.manifest_request_code ?? '0';
+      if (resp.responseCode >= 200 && resp.responseCode < 300) {
+        const fields = new ProtobufReader(new Uint8Array(resp.result as ArrayBuffer)).readAllFields();
+        const codeField = ProtobufReader.findFirst(fields, 1);
+        if (codeField !== null) {
+          return codeField.asBigInt().toString();
+        }
+      }
+      return '0';
     } catch (_e) {
       return '0';
     } finally {
@@ -175,6 +229,39 @@ export class SteamDepotDownloader {
     }
   }
 
+  private async httpGetBytesWithFailover(cdnUrls: string[], relativePath: string): Promise<Uint8Array> {
+    let lastErr: Error = new Error(`All CDN mirrors failed for ${relativePath}`);
+    const attempts = Math.min(4, cdnUrls.length);
+    for (let i = 0; i < attempts; i++) {
+      const fullUrl = `${cdnUrls[i]}${relativePath}`;
+      try {
+        return await this.httpGetBytes(fullUrl);
+      } catch (err) {
+        lastErr = err instanceof Error ? err : new Error(String(err));
+        Logger.warn('SteamDepot', `CDN mirror ${i + 1}/${attempts} failed (${fullUrl}): ${lastErr.message}`);
+      }
+    }
+    throw lastErr;
+  }
+
+  private selectTargetDepots(depots: SteamDepotInfo[]): SteamDepotInfo[] {
+    const filtered: SteamDepotInfo[] = [];
+    const preferredLangs: string[] = ['', 'schinese', 'tchinese', 'japanese', 'english'];
+    for (let i = 0; i < depots.length; i++) {
+      const d = depots[i];
+      const os = d.osList.toLowerCase();
+      if (os.length > 0 && !os.includes('windows') && !os.includes('linux')) {
+        continue;
+      }
+      const lang = d.language.toLowerCase();
+      if (lang.length > 0 && !preferredLangs.includes(lang)) {
+        continue;
+      }
+      filtered.push(d);
+    }
+    return filtered.length > 0 ? filtered : depots;
+  }
+
   // Full end-to-end download of a Steam game onto the HarmonyOS phone sandbox
   async downloadGameToPhone(
     session: SteamSession,
@@ -204,7 +291,7 @@ export class SteamDepotDownloader {
     this.pausedTasks.delete(task.taskId);
     onProgress(task);
 
-    // Demo Mode: stage a playable sample VN package into phone sandbox to demonstrate full pipeline
+    // Demo Mode: stage a richly illustrated playable VN package into phone sandbox
     if (session.isDemoMode) {
       return this.stageDemoDownload(task, onProgress);
     }
@@ -215,22 +302,37 @@ export class SteamDepotDownloader {
         await cm.connectAndLogon(session);
       }
 
-      const appInfos = await cm.requestAppInfo([appId]);
-      if (appInfos.length === 0) {
-        throw new Error(`No PICSProductInfo returned for AppID ${appId}`);
+      // Step 1: Request PICS Access Token first (required for paid/protected Steam apps)
+      let accessToken = 0n;
+      try {
+        const tokenMap = await cm.requestPicsAccessTokens([appId]);
+        const foundToken = tokenMap.get(appId);
+        if (foundToken !== undefined) {
+          accessToken = foundToken;
+        }
+      } catch (tokErr) {
+        Logger.warn('SteamDepot', `PICS access token request skipped: ${String(tokErr)}`);
       }
-      const depots = this.extractDepotsFromAppInfo(appId, appInfos[0].vdfText);
+
+      // Step 2: Fetch PICSProductInfo with access_token
+      const appInfos = await cm.requestAppInfo([appId], accessToken);
+      if (appInfos.length === 0 || appInfos[0].vdfText.length === 0) {
+        throw new Error(`未获取到 AppID ${appId} 的 Steam PICS 信息（请确认账号已拥有此游戏且网络正常）`);
+      }
+      const allDepots = this.extractDepotsFromAppInfo(appId, appInfos[0].vdfText);
+      const depots = this.selectTargetDepots(allDepots);
       if (depots.length === 0) {
-        throw new Error(`No downloadable public depots found for AppID ${appId}`);
+        throw new Error(`AppID ${appId} 未发现公开可下载的 Steam Depot`);
       }
 
       // Persist raw appinfo VDF inside game directory for UFS cloud rule extraction
       FileUtils.writeTextAtomic(`${targetDir}/.harmonygal_appinfo.vdf`, appInfos[0].vdfText);
 
-      const cdnBase = await this.resolveCdnBaseUrl();
+      const cdnUrls = await this.resolveCdnBaseUrls();
       const concurrency = OsCompat.detect().maxRecommendedChunkConcurrency;
-      Logger.info('SteamDepot', `Downloading ${depots.length} depot(s) via ${cdnBase} (concurrency=${concurrency})`);
+      Logger.info('SteamDepot', `Downloading ${depots.length} depot(s) via ${cdnUrls[0]} (mirrors=${cdnUrls.length}, concurrency=${concurrency})`);
 
+      let downloadedDepotsCount = 0;
       for (let dIdx = 0; dIdx < depots.length; dIdx++) {
         const depot = depots[dIdx];
         task.depotId = depot.depotId;
@@ -247,12 +349,12 @@ export class SteamDepotDownloader {
           keyResp.depotKey.byteOffset + keyResp.depotKey.byteLength
         );
 
-        const reqCode = await this.fetchManifestRequestCode(appId, depot.depotId, depot.manifestGid);
-        const manifestUrl = reqCode !== '0'
-          ? `${cdnBase}/depot/${depot.depotId}/manifest/${depot.manifestGid}/5/${reqCode}`
-          : `${cdnBase}/depot/${depot.depotId}/manifest/${depot.manifestGid}/5`;
+        const reqCode = await this.fetchManifestRequestCode(session, appId, depot.depotId, depot.manifestGid);
+        const manifestRelPath = reqCode !== '0'
+          ? `/depot/${depot.depotId}/manifest/${depot.manifestGid}/5/${reqCode}`
+          : `/depot/${depot.depotId}/manifest/${depot.manifestGid}/5`;
 
-        const rawManifestBytes = await this.httpGetBytes(manifestUrl);
+        const rawManifestBytes = await this.httpGetBytesWithFailover(cdnUrls, manifestRelPath);
         // Steam CDN wraps manifest binary inside a ZIP container; native layer unpacks it cleanly
         const manifestPayloadBuf = galEngine.unpackSteamManifestContainer(
           rawManifestBytes.buffer.slice(rawManifestBytes.byteOffset, rawManifestBytes.byteOffset + rawManifestBytes.byteLength)
@@ -275,12 +377,17 @@ export class SteamDepotDownloader {
         }
         onProgress(task);
 
-        await this.downloadManifestFiles(task, cdnBase, depot.depotId, depotKeyBuf, manifest, onProgress);
+        await this.downloadManifestFiles(task, cdnUrls, depot.depotId, depotKeyBuf, manifest, onProgress);
+        downloadedDepotsCount++;
         if (this.pausedTasks.has(task.taskId)) {
           task.status = 'paused';
           onProgress(task);
           return task;
         }
+      }
+
+      if (downloadedDepotsCount === 0) {
+        throw new Error(`当前 Steam 账号未获得 AppID ${appId} 的 Depot 解密密钥（请确认该游戏已购入当前账号库中，或点击下方离线测试包/PC伴侣同步）`);
       }
 
       task.status = 'completed';
@@ -289,16 +396,16 @@ export class SteamDepotDownloader {
       return task;
     } catch (err) {
       task.status = 'failed';
-      task.errorMessage = String(err);
+      task.errorMessage = err instanceof Error ? err.message : String(err);
       onProgress(task);
-      Logger.error('SteamDepot', `Download failed for ${appId}: ${String(err)}`);
+      Logger.error('SteamDepot', `Download failed for ${appId}: ${task.errorMessage}`);
       return task;
     }
   }
 
   private async downloadManifestFiles(
     task: DownloadTask,
-    cdnBase: string,
+    cdnUrls: string[],
     depotId: number,
     depotKeyBuf: ArrayBuffer,
     manifest: DepotManifest,
@@ -316,7 +423,7 @@ export class SteamDepotDownloader {
         continue;
       }
       const destPath = `${task.targetDir}/${entry.filename}`;
-      // Resume support: skip files already verified by exact SHA-1
+      // Resume support: skip files already verified by exact streaming SHA-1
       if (FileUtils.exists(destPath) && entry.fileSha1Hex.length === 40) {
         const existingSha1 = await FileUtils.computeFileSha1Hex(destPath);
         if (existingSha1.toLowerCase() === entry.fileSha1Hex.toLowerCase()) {
@@ -327,42 +434,79 @@ export class SteamDepotDownloader {
         }
       }
 
-      const fileBuffer = new Uint8Array(entry.size);
-      for (let cIdx = 0; cIdx < entry.chunks.length; cIdx++) {
-        if (this.pausedTasks.has(task.taskId)) {
-          return;
+      // Stream chunks directly to temp file on disk at chunk.offset (zero multi-GB RAM OOM!)
+      const tmpPath = `${destPath}.dlpart`;
+      const outFile = FileUtils.openRandomWriteFile(tmpPath);
+      try {
+        for (let cIdx = 0; cIdx < entry.chunks.length; cIdx++) {
+          if (this.pausedTasks.has(task.taskId)) {
+            return;
+          }
+          const chunk = entry.chunks[cIdx];
+          const chunkRelPath = `/depot/${depotId}/chunk/${chunk.chunkSha1Hex}`;
+          const encryptedChunk = await this.httpGetBytesWithFailover(cdnUrls, chunkRelPath);
+
+          // Native C++ AES-256-CBC decrypt + ZIP/VZ-LZMA/Zlib decompress
+          const plainBuf = galEngine.decryptAndDecompressSteamChunk(
+            encryptedChunk.buffer.slice(encryptedChunk.byteOffset, encryptedChunk.byteOffset + encryptedChunk.byteLength),
+            depotKeyBuf,
+            chunk.uncompressedSize
+          );
+          const plainBytes = new Uint8Array(plainBuf);
+          if (plainBytes.length === 0 && chunk.uncompressedSize > 0) {
+            throw new Error(`Chunk decrypt/decompress empty: ${chunk.chunkSha1Hex} on ${entry.filename}`);
+          }
+          FileUtils.writeChunkAtOffset(outFile, chunk.offset, plainBytes);
+
+          task.completedChunks++;
+          task.downloadedBytes += plainBytes.length;
+          const elapsedSec = Math.max(0.1, (Date.now() - startMs) / 1000);
+          task.speedBytesPerSec = Math.floor(task.downloadedBytes / elapsedSec);
+          onProgress(task);
         }
-        const chunk = entry.chunks[cIdx];
-        const chunkUrl = `${cdnBase}/depot/${depotId}/chunk/${chunk.chunkSha1Hex}`;
-        const encryptedChunk = await this.httpGetBytes(chunkUrl);
-
-        // Native C++ AES-256-CBC (Steam IV decryption + CBC decrypt + decompress)
-        const plainBuf = galEngine.decryptAndDecompressSteamChunk(
-          encryptedChunk.buffer.slice(encryptedChunk.byteOffset, encryptedChunk.byteOffset + encryptedChunk.byteLength),
-          depotKeyBuf,
-          chunk.uncompressedSize
-        );
-        const plainBytes = new Uint8Array(plainBuf);
-        fileBuffer.set(plainBytes, chunk.offset);
-
-        task.completedChunks++;
-        task.downloadedBytes += plainBytes.length;
-        const elapsedSec = Math.max(0.1, (Date.now() - startMs) / 1000);
-        task.speedBytesPerSec = Math.floor(task.downloadedBytes / elapsedSec);
-        onProgress(task);
+      } finally {
+        FileUtils.closeFileQuietly(outFile);
       }
 
-      // Final file SHA-1 verification before atomic commit
-      if (entry.fileSha1Hex.length === 40) {
-        const actualSha1 = await FileUtils.computeSha1Hex(fileBuffer);
+      // Streaming SHA-1 verification before atomic rename commit
+      if (entry.fileSha1Hex.length === 40 && entry.size > 0) {
+        const actualSha1 = await FileUtils.computeFileSha1Hex(tmpPath);
         if (actualSha1.toLowerCase() !== entry.fileSha1Hex.toLowerCase()) {
+          FileUtils.deleteRecursive(tmpPath);
           throw new Error(
             `SHA-1 mismatch on ${entry.filename}: expected ${entry.fileSha1Hex}, got ${actualSha1}`
           );
         }
       }
-      FileUtils.writeBytesAtomic(destPath, fileBuffer);
+      FileUtils.renameFile(tmpPath, destPath);
     }
+  }
+
+  // Stage an offline illustrated demo scenario for immediate sandbox verification
+  async stageOfflineDemoPackage(
+    appId: number,
+    gameName: string,
+    onProgress: DownloadProgressCallback
+  ): Promise<DownloadTask> {
+    const targetDir = `${this.sandboxFilesDir}/games/${appId}`;
+    FileUtils.ensureDir(targetDir);
+    const task: DownloadTask = {
+      taskId: `demo_${appId}_${Date.now()}`,
+      appId: appId,
+      gameName: gameName,
+      depotId: appId + 1,
+      manifestGid: '8847291048271649201',
+      status: 'downloading',
+      totalBytes: 1024 * 640,
+      downloadedBytes: 0,
+      totalChunks: 8,
+      completedChunks: 0,
+      speedBytesPerSec: 0,
+      targetDir: targetDir,
+      errorMessage: '',
+      startedAt: Date.now()
+    };
+    return this.stageDemoDownload(task, onProgress);
   }
 
   private async stageDemoDownload(
@@ -382,32 +526,73 @@ export class SteamDepotDownloader {
         onProgress(task);
         return task;
       }
-      await new Promise<void>((resolve) => setTimeout(resolve, 180));
+      await new Promise<void>((resolve) => setTimeout(resolve, 140));
       task.completedChunks = i;
       task.downloadedBytes = i * 81920;
-      task.speedBytesPerSec = 420 * 1024;
+      task.speedBytesPerSec = 520 * 1024;
       onProgress(task);
     }
 
-    // Write a real playable KAG3 script into the phone sandbox directory so the game launches immediately!
-    const sampleKs = [
+    const isSenren = task.appId === 1144400 || task.gameName.includes('千恋');
+    const heroBg = isSenren ? 'bg_shrine_autumn' : 'bg_sakura_evening';
+    const heroSprite = isSenren ? 'chara_murasame' : 'chara_sora';
+    const heroName = isSenren ? '丛雨 (Murasame)' : '苍井空音';
+
+    // Write a rich multi-scene visual novel KAG3 script with real background CGs & character sprites
+    const sampleKs = isSenren ? [
+      '; HarmonyGalSteam 穗织风物体验章 · Kirikiri KAG3 兼容脚本',
+      `*start`,
+      `[bg storage="${heroBg}"]`,
+      `[bgm storage="bgm_shrine_sunset"]`,
+      `[chara_show name="murasame" slot="center" storage="${heroSprite}"]`,
+      `【${heroName}】「主人！傍晚的穗织神社红叶满山，朱红鸟居在夕阳下是不是格外漂亮呀？」[p]`,
+      `【${heroName}】「《${task.gameName}》测试剧本与和风场景 CG 已经成功载入纯血鸿蒙本地沙盒啦！」[p]`,
+      `【${heroName}】「如果你已绑定正版 Steam 账号并拥有本作，也可以直接通过 SteamPipe 下载真实 .xp3 资源包，自动解码显示原版 CG 与立绘哦。」[p]`,
+      `[choice text="前往石阶下的温泉旅馆庭院（切换和风暮樱场景）" target="*branch_sakura"]`,
+      `[choice text="登上山顶观星台（切换星空夜景与云存档测试）" target="*branch_night"]`,
+      `[s]`,
+      `*branch_sakura`,
+      `[set var="route" value="sakura_inn"]`,
+      `[bg storage="bg_sakura_evening"]`,
+      `[chara_show name="murasame" slot="left" storage="${heroSprite}"]`,
+      `[chara_show name="sora" slot="right" storage="chara_sora"]`,
+      `【${heroName}】「看呀，暮色樱花坂道的风景切换过来啦！左右双立绘构图也会自动适配横屏视口。」[p]`,
+      `【苍井空音】「点击下方 Q.Save 即可按 Steam UFS 目录规范保存进度，并与 Steam Cloud 双向同步！」[p]`,
+      `[jump target="*ending"]`,
+      `*branch_night`,
+      `[set var="route" value="starlight_shrine"]`,
+      `[bg storage="bg_starlight_night"]`,
+      `[chara_show name="murasame" slot="center" storage="${heroSprite}"]`,
+      `【${heroName}】「夜幕降临，满天繁星映照着山下的温泉街灯火……这段剧情分支已经记录进存档变量啦。」[p]`,
+      `【${heroName}】「无论在 PC 还是鸿蒙手机上，都能随时读档无缝续玩哦！」[p]`,
+      `[jump target="*ending"]`,
+      `*ending`,
+      `[unlock_achievement id="ACH_SENREN_DEMO"]`,
+      `【系统】「《${task.gameName}》视觉画面测试章节完结！你可以体验读档、回看 Log 或返回查看云存档。」[p]`,
+      `[end]`
+    ].join('\n') : [
       '; HarmonyGalSteam Downloaded Demo Scenario',
       `*start`,
-      `[bg storage="bg_sakura_evening"]`,
+      `[bg storage="${heroBg}"]`,
       `[bgm storage="bgm_nostalgia"]`,
-      `[chara_show name="rin" slot="center" storage="rin_smile"]`,
-      `【凛】「欢迎来到纯血鸿蒙手机端！《${task.gameName}》已通过 Steam Depot 沙盒下载完成。」[p]`,
-      `【凛】「点击下方的存档按钮，进度会自动按 Steam UFS 目录规则保存并同步至 Steam Cloud 哦。」[p]`,
-      `[choice text="测试云存档同步分支" target="*branch_cloud"]`,
-      `[choice text="查看多引擎自适应特性" target="*branch_engine"]`,
+      `[chara_show name="sora" slot="center" storage="${heroSprite}"]`,
+      `【${heroName}】「欢迎来到纯血鸿蒙手机端！《${task.gameName}》已成功载入本地沙盒。」[p]`,
+      `[bg storage="bg_school_morning"]`,
+      `【${heroName}】「现在已经切换到晨光教室 CG 场景。点击下方的存档按钮，进度会自动按 Steam UFS 目录规则保存并同步至 Steam Cloud。」[p]`,
+      `[choice text="测试星空夜景与云存档分支" target="*branch_cloud"]`,
+      `[choice text="查看多引擎自适应与双立绘展示" target="*branch_engine"]`,
       `[s]`,
       `*branch_cloud`,
       `[set var="route" value="cloud"]`,
-      `【凛】「已记录分支变量 route=cloud！你随时可以在 PC 与鸿蒙手机之间无缝接力游玩。」[p]`,
+      `[bg storage="bg_starlight_night"]`,
+      `【${heroName}】「已记录分支变量 route=cloud！你随时可以在 PC 与鸿蒙手机之间无缝接力游玩。」[p]`,
       `[jump target="*ending"]`,
       `*branch_engine`,
       `[set var="route" value="engine"]`,
-      `【凛】「本应用原生适配 Kirikiri(.xp3)、Ren'Py(.rpa)、ONScripter(.nsa) 与 ArkWeb(Tyrano/RPGM/WebGAL)。」[p]`,
+      `[bg storage="bg_shrine_autumn"]`,
+      `[chara_show name="sora" slot="left" storage="chara_sora"]`,
+      `[chara_show name="murasame" slot="right" storage="chara_murasame"]`,
+      `【${heroName}】「本应用原生适配 Kirikiri(.xp3/.tlg)、Ren'Py(.rpa)、ONScripter(.nsa) 与 ArkWeb(Tyrano/RPGM/WebGAL)。」[p]`,
       `[jump target="*ending"]`,
       `*ending`,
       `[unlock_achievement id="ACH_TRUE_END"]`,
