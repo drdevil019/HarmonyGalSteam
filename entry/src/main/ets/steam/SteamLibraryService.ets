@@ -7,6 +7,8 @@ import { Logger } from '../common/Logger';
 import { SteamAchievement, SteamGame, SteamSession } from '../model/SteamModels';
 import { SteamAuthService } from './SteamAuthService';
 import { SteamCloudPlanner } from './SteamCloudPlanner';
+import { SteamCmClient } from './SteamCmClient';
+import { ParsedOwnedGame } from './SteamCmFramer';
 
 interface OwnedGamesApiGame {
   appid: number;
@@ -170,11 +172,88 @@ export class SteamLibraryService {
     return session;
   }
 
+  private buildGamesFromOwnedEntries(rawEntries: OwnedGamesApiGame[], accountName: string): SteamGame[] {
+    const games: SteamGame[] = [];
+
+    // Always prepend the 2 built-in playable test titles so user can verify engine playback anytime
+    const builtInDemo = this.buildDemoLibrary().filter(
+      (g: SteamGame) => g.appId === 9999001 || g.appId === 9999002
+    );
+    for (let i = 0; i < builtInDemo.length; i++) {
+      games.push(builtInDemo[i]);
+    }
+
+    for (let i = 0; i < rawEntries.length; i++) {
+      const g = rawEntries[i];
+      const known = this.findKnownGalgame(g.appid);
+      const localCheck = this.inspectLocalInstall(g.appid);
+      const rawName = g.name !== undefined && g.name.length > 0 ? g.name : `Steam App ${g.appid}`;
+
+      games.push({
+        appId: g.appid,
+        name: rawName,
+        zhName: known !== null ? known.zhTitle : rawName,
+        developer: known !== null ? known.developer : 'Steam Store',
+        playtimeMinutes: g.playtime_forever ?? 0,
+        lastPlayedTimestamp: g.rtime_last_played ?? 0,
+        headerImageUrl: `https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${g.appid}/header.jpg`,
+        isVisualNovel: this.guessIsVisualNovel(rawName, known),
+        engineType: known !== null ? known.engineHint : 'unknown',
+        installedOnPhone: localCheck[0],
+        installPath: localCheck[1],
+        installedSizeBytes: localCheck[2],
+        cloudEnabled: known !== null ? known.cloudSupported : true,
+        cloudSyncStatus: localCheck[0] ? 'synced' : 'unknown',
+        lastCloudSyncAt: 0,
+        ufsRules: SteamCloudPlanner.extractUfsRulesFromVdf(g.appid, '')
+      });
+    }
+
+    // Sort: Visual Novels & Installed games first, then by playtime descending
+    games.sort((a: SteamGame, b: SteamGame) => {
+      if (a.installedOnPhone !== b.installedOnPhone) {
+        return a.installedOnPhone ? -1 : 1;
+      }
+      if (a.isVisualNovel !== b.isVisualNovel) {
+        return a.isVisualNovel ? -1 : 1;
+      }
+      return b.playtimeMinutes - a.playtimeMinutes;
+    });
+
+    Logger.info('SteamLibrary', `Loaded ${games.length} games from Steam account ${accountName}`);
+    return games;
+  }
+
   async fetchOwnedGames(session: SteamSession): Promise<SteamGame[]> {
     if (session.isDemoMode) {
       return this.buildDemoLibrary();
     }
 
+    // Primary path: Authenticated Steam CM ServiceMethod Player.GetOwnedGames#1
+    // Works without Web API Key, works for private profiles, and routes cleanly over wss://*.steamserver.net!
+    try {
+      const cm = SteamCmClient.getInstance();
+      if (!cm.isLoggedOn()) {
+        await cm.connectAndLogon(session);
+      }
+      const cmGames: ParsedOwnedGame[] = await cm.requestOwnedGames(session.steamId64);
+      if (cmGames.length > 0) {
+        const converted: OwnedGamesApiGame[] = [];
+        for (let i = 0; i < cmGames.length; i++) {
+          converted.push({
+            appid: cmGames[i].appId,
+            name: cmGames[i].name,
+            playtime_forever: cmGames[i].playtimeForever,
+            rtime_last_played: cmGames[i].lastPlayedTimestamp
+          });
+        }
+        return this.buildGamesFromOwnedEntries(converted, session.accountName);
+      }
+    } catch (cmErr) {
+      Logger.warn('SteamLibrary', `CM Player.GetOwnedGames#1 fallback to HTTPS Web API: ${Logger.formatError(cmErr)}`);
+    }
+
+    // Secondary path: HTTPS IPlayerService/GetOwnedGames/v1
     const req = http.createHttp();
     try {
       const validToken = await SteamAuthService.getInstance().ensureValidAccessToken(session);
@@ -197,55 +276,7 @@ export class SteamLibraryService {
 
       const parsed: OwnedGamesApiResponse = JSON.parse(resp.result as string) as OwnedGamesApiResponse;
       const apiGames = parsed.response?.games ?? [];
-      const games: SteamGame[] = [];
-
-      // Always prepend the 2 built-in playable test titles so user can verify engine playback anytime
-      const builtInDemo = this.buildDemoLibrary().filter(
-        (g: SteamGame) => g.appId === 9999001 || g.appId === 9999002
-      );
-      for (let i = 0; i < builtInDemo.length; i++) {
-        games.push(builtInDemo[i]);
-      }
-
-      for (let i = 0; i < apiGames.length; i++) {
-        const g = apiGames[i];
-        const known = this.findKnownGalgame(g.appid);
-        const localCheck = this.inspectLocalInstall(g.appid);
-        const rawName = g.name !== undefined ? g.name : `Steam App ${g.appid}`;
-
-        games.push({
-          appId: g.appid,
-          name: rawName,
-          zhName: known !== null ? known.zhTitle : rawName,
-          developer: known !== null ? known.developer : 'Steam Store',
-          playtimeMinutes: g.playtime_forever ?? 0,
-          lastPlayedTimestamp: g.rtime_last_played ?? 0,
-          headerImageUrl: `https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${g.appid}/header.jpg`,
-          isVisualNovel: this.guessIsVisualNovel(rawName, known),
-          engineType: known !== null ? known.engineHint : 'unknown',
-          installedOnPhone: localCheck[0],
-          installPath: localCheck[1],
-          installedSizeBytes: localCheck[2],
-          cloudEnabled: known !== null ? known.cloudSupported : true,
-          cloudSyncStatus: localCheck[0] ? 'synced' : 'unknown',
-          lastCloudSyncAt: 0,
-          ufsRules: SteamCloudPlanner.extractUfsRulesFromVdf(g.appid, '')
-        });
-      }
-
-      // Sort: Visual Novels & Installed games first, then by playtime descending
-      games.sort((a: SteamGame, b: SteamGame) => {
-        if (a.installedOnPhone !== b.installedOnPhone) {
-          return a.installedOnPhone ? -1 : 1;
-        }
-        if (a.isVisualNovel !== b.isVisualNovel) {
-          return a.isVisualNovel ? -1 : 1;
-        }
-        return b.playtimeMinutes - a.playtimeMinutes;
-      });
-
-      Logger.info('SteamLibrary', `Loaded ${games.length} games from Steam account ${session.accountName}`);
-      return games;
+      return this.buildGamesFromOwnedEntries(apiGames, session.accountName);
     } finally {
       req.destroy();
     }
@@ -305,7 +336,7 @@ export class SteamLibraryService {
       }
       return list;
     } catch (err) {
-      Logger.warn('SteamLibrary', `Achievements unavailable for ${appId}: ${String(err)}`);
+      Logger.warn('SteamLibrary', `Achievements unavailable for ${appId}: ${Logger.formatError(err)}`);
       return [];
     } finally {
       req.destroy();

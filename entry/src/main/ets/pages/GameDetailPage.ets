@@ -196,6 +196,24 @@ struct GameDetailPage {
     }
   }
 
+  private uninstallLocalGame(): void {
+    if (this.game === null || this.busy || this.game.installPath.startsWith('rawfile://')) {
+      return;
+    }
+    if (this.game.installPath.length > 0 && FileUtils.exists(this.game.installPath)) {
+      FileUtils.deleteRecursive(this.game.installPath);
+    }
+    const targetGame = this.game;
+    targetGame.installedOnPhone = false;
+    targetGame.installPath = '';
+    targetGame.installedSizeBytes = 0;
+    this.game = targetGame;
+    this.statusNotice = '已清理手机沙盒本地文件，可重新下载。';
+    this.syncGameInstalledIntoStore(targetGame);
+    this.analyzeInstalledEngine();
+    promptAction.showToast({ message: `已清理《${targetGame.zhName}》本地缓存` });
+  }
+
   private launchGame(): void {
     if (this.game === null) {
       return;
@@ -301,7 +319,7 @@ struct GameDetailPage {
               .padding(12)
               .linearGradient({
                 angle: 180,
-                colors: [['#000F111A', 0.0], ['#E60F111A', 0.45], ['#F50F111A', 1.0]]
+                colors: [['#000F111A', 0.0], ['#EE0F111A', 0.42], ['#FA0F111A', 1.0]]
               })
               .borderRadius({ bottomLeft: 16, bottomRight: 16 })
               .alignItems(HorizontalAlign.Start)
@@ -368,26 +386,48 @@ struct GameDetailPage {
                 .border({ width: 1, color: this.statusNotice.startsWith('❌') ? '#66FF5E7E' : '#2D3554' })
             }
 
-            // Secondary offline demo & PC Companion sync row
-            if (!this.game.installedOnPhone || this.statusNotice.startsWith('❌')) {
-              Row({ space: 10 }) {
-                Button('🎭 安装离线测试包')
+            // Secondary management row: offline test package / Steam re-download / PC Companion / uninstall
+            if (!this.game.installPath.startsWith('rawfile://')) {
+              Row({ space: 8 }) {
+                if (this.game.installedOnPhone) {
+                  Button('⬇ 重下 Steam')
+                    .layoutWeight(1)
+                    .height(34)
+                    .fontSize(11)
+                    .backgroundColor('#2B2654')
+                    .fontColor('#D9CEFF')
+                    .borderRadius(10)
+                    .onClick(() => this.startDownloadToPhone())
+                }
+
+                Button(this.game.installedOnPhone ? '🎭 刷新测试包' : '🎭 安装离线测试包')
                   .layoutWeight(1)
-                  .height(36)
-                  .fontSize(12)
+                  .height(34)
+                  .fontSize(11)
                   .backgroundColor('#252C48')
                   .fontColor('#E4E8F7')
                   .borderRadius(10)
                   .onClick(() => this.installOfflineDemoPackage())
 
-                Button('🖥 PC Companion 拉取')
+                Button('🖥 Companion')
                   .layoutWeight(1)
-                  .height(36)
-                  .fontSize(12)
+                  .height(34)
+                  .fontSize(11)
                   .backgroundColor('#1E2A44')
                   .fontColor('#9EC0FF')
                   .borderRadius(10)
                   .onClick(() => this.pullFromCompanion())
+
+                if (this.game.installedOnPhone) {
+                  Button('🗑 清理')
+                    .width(64)
+                    .height(34)
+                    .fontSize(11)
+                    .backgroundColor('#3A1E2E')
+                    .fontColor('#FF8EA8')
+                    .borderRadius(10)
+                    .onClick(() => this.uninstallLocalGame())
+                }
               }
               .width('100%')
             }

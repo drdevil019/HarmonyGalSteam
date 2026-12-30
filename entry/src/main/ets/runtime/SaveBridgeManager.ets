@@ -106,7 +106,7 @@ export class SaveBridgeManager {
       }
       return plan.conflicts.length === 0;
     } catch (err) {
-      Logger.warn('SaveBridge', `Background auto-sync deferred for ${appId}: ${String(err)}`);
+      Logger.warn('SaveBridge', `Background auto-sync deferred for ${appId}: ${Logger.formatError(err)}`);
       return false;
     }
   }

@@ -396,7 +396,7 @@ export class SteamDepotDownloader {
       return task;
     } catch (err) {
       task.status = 'failed';
-      task.errorMessage = err instanceof Error ? err.message : String(err);
+      task.errorMessage = Logger.formatError(err);
       onProgress(task);
       Logger.error('SteamDepot', `Download failed for ${appId}: ${task.errorMessage}`);
       return task;

@@ -9,6 +9,7 @@ import { SteamSession } from '../model/SteamModels';
 import {
   DecodedCmPacket,
   ParsedDepotKeyResponse,
+  ParsedOwnedGame,
   ParsedPicsAccessToken,
   ParsedPicsAppInfo,
   SteamCmFramer,
@@ -81,10 +82,18 @@ export class SteamCmClient {
           urls.push(`wss://${list[i].endpoint}/cmsocket/`);
         }
       }
-      return urls.length > 0 ? urls : ['wss://cmp1-hkg1.steamserver.net:443/cmsocket/'];
+      return urls.length > 0 ? urls : [
+        'wss://cmp1-hkg1.steamserver.net:443/cmsocket/',
+        'wss://cmp2-tyo3.steamserver.net:27020/cmsocket/',
+        'wss://cmp1-sgp1.steamserver.net:443/cmsocket/'
+      ];
     } catch (err) {
-      Logger.warn('SteamCM', `CM discovery fallback: ${String(err)}`);
-      return ['wss://cmp1-hkg1.steamserver.net:443/cmsocket/'];
+      Logger.warn('SteamCM', `CM discovery fallback: ${Logger.formatError(err)}`);
+      return [
+        'wss://cmp1-hkg1.steamserver.net:443/cmsocket/',
+        'wss://cmp2-tyo3.steamserver.net:27020/cmsocket/',
+        'wss://cmp1-sgp1.steamserver.net:443/cmsocket/'
+      ];
     } finally {
       req.destroy();
     }
@@ -405,6 +414,15 @@ export class SteamCmClient {
       Logger.warn('SteamCM', `GetManifestRequestCode EResult=${resp.header.eresult} for depot=${depotId}`);
     }
     return SteamCmFramer.parseManifestRequestCodeResponse(resp.body);
+  }
+
+  async requestOwnedGames(steamId64: string): Promise<ParsedOwnedGame[]> {
+    const body = SteamCmFramer.buildGetOwnedGamesBody(steamId64);
+    const resp = await this.callServiceMethod('Player.GetOwnedGames#1', body, 20000);
+    if (resp.header.eresult !== 0 && resp.header.eresult !== 1) {
+      Logger.warn('SteamCM', `Player.GetOwnedGames#1 EResult=${resp.header.eresult}`);
+    }
+    return SteamCmFramer.parseGetOwnedGamesResponse(resp.body);
   }
 
   disconnect(): void {

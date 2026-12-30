@@ -80,9 +80,11 @@ struct Index {
       }
       AppStorage.setOrCreate(AppStorageKeys.LIBRARY, this.games);
     } catch (err) {
-      Logger.error('Index', `Library refresh failed: ${String(err)}`);
-      promptAction.showToast({ message: `同步游戏库失败：${String(err)}` });
+      const msg = Logger.formatError(err);
+      Logger.error('Index', `Library refresh failed: ${msg}`);
+      promptAction.showToast({ message: `同步游戏库失败：${msg}` });
       this.games = SteamLibraryService.getInstance().buildDemoLibrary();
+      AppStorage.setOrCreate(AppStorageKeys.LIBRARY, this.games);
     } finally {
       this.loadingLibrary = false;
     }
@@ -200,9 +202,35 @@ struct Index {
       .padding({ left: 16, right: 16 })
 
       Row({ space: 8 }) {
-        this.filterChip('all', `全部 (${this.games.length})`)
-        this.filterChip('vn', '仅 Galgame / VN')
-        this.filterChip('installed', '已下载到手机')
+        Text(`全部 (${this.games.length})`)
+          .fontSize(12)
+          .fontColor(this.filterMode === 'all' ? '#FFFFFF' : '#9AA3C2')
+          .backgroundColor(this.filterMode === 'all' ? '#7C5CFF' : '#181C2B')
+          .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+          .borderRadius(999)
+          .onClick(() => {
+            this.filterMode = 'all';
+          })
+
+        Text('仅 Galgame / VN')
+          .fontSize(12)
+          .fontColor(this.filterMode === 'vn' ? '#FFFFFF' : '#9AA3C2')
+          .backgroundColor(this.filterMode === 'vn' ? '#7C5CFF' : '#181C2B')
+          .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+          .borderRadius(999)
+          .onClick(() => {
+            this.filterMode = 'vn';
+          })
+
+        Text('已下载到手机')
+          .fontSize(12)
+          .fontColor(this.filterMode === 'installed' ? '#FFFFFF' : '#9AA3C2')
+          .backgroundColor(this.filterMode === 'installed' ? '#7C5CFF' : '#181C2B')
+          .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+          .borderRadius(999)
+          .onClick(() => {
+            this.filterMode = 'installed';
+          })
       }
       .width('100%')
       .padding({ left: 16, right: 16 })

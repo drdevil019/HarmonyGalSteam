@@ -38,6 +38,13 @@ export interface ParsedPicsAccessToken {
   accessToken: bigint;
 }
 
+export interface ParsedOwnedGame {
+  appId: number;
+  name: string;
+  playtimeForever: number;
+  lastPlayedTimestamp: number;
+}
+
 export class SteamCmFramer {
   static writeUint32LE(target: Uint8Array, offset: number, value: number): void {
     const u = value >>> 0;
@@ -283,6 +290,38 @@ export class SteamCmFramer {
     const fields = new ProtobufReader(body).readAllFields();
     const codeField = ProtobufReader.findFirst(fields, 1);
     return codeField !== null ? codeField.asBigInt().toString() : '0';
+  }
+
+  // CPlayer_GetOwnedGames_Request (via ServiceMethod Player.GetOwnedGames#1)
+  static buildGetOwnedGamesBody(steamId64: string): Uint8Array {
+    const w = new ProtobufWriter();
+    w.writeUint64(1, BigInt(steamId64));
+    w.writeBool(2, true);       // include_appinfo
+    w.writeBool(3, true);       // include_played_free_games
+    w.writeBool(5, true);       // include_free_sub
+    w.writeString(7, 'schinese');
+    return w.finish();
+  }
+
+  // CPlayer_GetOwnedGames_Response: 1=game_count, 2=repeated Game(1=appid, 2=name, 4=playtime_forever, 11=rtime_last_played)
+  static parseGetOwnedGamesResponse(body: Uint8Array): ParsedOwnedGame[] {
+    const games: ParsedOwnedGame[] = [];
+    const fields = new ProtobufReader(body).readAllFields();
+    const gameFields = ProtobufReader.findAll(fields, 2);
+    for (let i = 0; i < gameFields.length; i++) {
+      const gf = new ProtobufReader(gameFields[i].asBytes()).readAllFields();
+      const appIdField = ProtobufReader.findFirst(gf, 1);
+      if (appIdField === null) {
+        continue;
+      }
+      games.push({
+        appId: appIdField.asNumber(),
+        name: ProtobufReader.findFirst(gf, 2)?.asString() ?? `Steam App ${appIdField.asNumber()}`,
+        playtimeForever: ProtobufReader.findFirst(gf, 4)?.asNumber() ?? 0,
+        lastPlayedTimestamp: ProtobufReader.findFirst(gf, 11)?.asNumber() ?? 0
+      });
+    }
+    return games;
   }
 
   // CMsgClientGetDepotDecryptionKey (EMsg 5438)

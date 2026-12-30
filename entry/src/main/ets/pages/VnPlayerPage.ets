@@ -275,19 +275,16 @@ struct VnPlayerPage {
         .objectFit(ImageFit.Cover)
         .opacity(this.bgFadeOpacity)
         .interpolation(ImageInterpolation.High)
-        .onTouch((event: TouchEvent) => {
-          if (event.touches.length > 0 && event.type === TouchType.Down) {
-            const t = event.touches[0];
-            galEngine.triggerVnTouch(t.x / 1280.0, t.y / 720.0, 0);
-            if (this.hideHud) {
-              this.hideHud = false;
-            } else if (!this.showBacklog && !this.showSaveModal) {
-              this.advanceScene();
-            }
+        .onClick(() => {
+          galEngine.triggerVnTouch(0.5, 0.45, 0);
+          if (this.hideHud) {
+            this.hideHud = false;
+          } else if (!this.showBacklog && !this.showSaveModal) {
+            this.advanceScene();
           }
         })
 
-      // Layer 3: Multi-Slot Anime Character Sprite (Tachie) Stage
+      // Layer 3: Multi-Slot Anime Character Sprite (Tachie) Stage (fully click-through & tucked neatly behind dialogue box)
       if (this.scene !== null) {
         Row() {
           // Left Character Slot
@@ -297,12 +294,14 @@ struct VnPlayerPage {
                 .height('92%')
                 .objectFit(ImageFit.Contain)
                 .interpolation(ImageInterpolation.High)
+                .hitTestBehavior(HitTestMode.None)
             }
           }
           .layoutWeight(1)
           .height('100%')
           .justifyContent(FlexAlign.End)
           .alignItems(HorizontalAlign.Center)
+          .hitTestBehavior(HitTestMode.None)
 
           // Center Character Slot
           Column() {
@@ -311,12 +310,14 @@ struct VnPlayerPage {
                 .height('96%')
                 .objectFit(ImageFit.Contain)
                 .interpolation(ImageInterpolation.High)
+                .hitTestBehavior(HitTestMode.None)
             }
           }
           .layoutWeight(1.2)
           .height('100%')
           .justifyContent(FlexAlign.End)
           .alignItems(HorizontalAlign.Center)
+          .hitTestBehavior(HitTestMode.None)
 
           // Right Character Slot
           Column() {
@@ -325,16 +326,18 @@ struct VnPlayerPage {
                 .height('92%')
                 .objectFit(ImageFit.Contain)
                 .interpolation(ImageInterpolation.High)
+                .hitTestBehavior(HitTestMode.None)
             }
           }
           .layoutWeight(1)
           .height('100%')
           .justifyContent(FlexAlign.End)
           .alignItems(HorizontalAlign.Center)
+          .hitTestBehavior(HitTestMode.None)
         }
         .width('100%')
-        .height('92%')
-        .padding({ left: 24, right: 24 })
+        .height('90%')
+        .padding({ left: 24, right: 24, bottom: 26 })
         .opacity(this.scene.activeChoices.length > 0 ? 0.55 : 1.0)
         .hitTestBehavior(HitTestMode.None)
       }
@@ -448,6 +451,11 @@ struct VnPlayerPage {
         .borderRadius(16)
         .border({ width: 1, color: '#44FFFFFF' })
         .alignItems(HorizontalAlign.Start)
+        .onClick(() => {
+          if (!this.showBacklog && !this.showSaveModal) {
+            this.advanceScene();
+          }
+        })
       }
 
       // Layer 6: Backlog Overlay

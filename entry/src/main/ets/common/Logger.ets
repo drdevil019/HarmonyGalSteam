@@ -13,6 +13,28 @@ const MAX_RING_ENTRIES: number = 300;
 export class Logger {
   private static ringBuffer: DiagnosticLogEntry[] = [];
 
+  // Safely format HarmonyOS BusinessError ({ code, message }), Error, or plain values without "[object Object]"
+  static formatError(err: Object | Error | string | number | null | undefined): string {
+    if (err === null || err === undefined) {
+      return 'Unknown error';
+    }
+    if (typeof err === 'string' || typeof err === 'number') {
+      return String(err);
+    }
+    if (err instanceof Error) {
+      return err.message.length > 0 ? err.message : err.name;
+    }
+    try {
+      const json = JSON.stringify(err);
+      if (json && json !== '{}') {
+        return json;
+      }
+    } catch (_e) {
+      // ignore stringify error
+    }
+    return String(err);
+  }
+
   private static push(level: string, tag: string, message: string): void {
     Logger.ringBuffer.push({
       timestamp: Date.now(),
