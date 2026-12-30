@@ -52,6 +52,9 @@ def main() -> None:
         ROOT / "profiles/harmonyos6/build-profile.json5",
         ROOT / "profiles/harmonyos7/build-profile.json5",
     ]
+    for profile in ("harmonyos5", "harmonyos6", "harmonyos7"):
+        for name in ("hvigor-config.json5", "oh-package.json5"):
+            config_files.append(ROOT / "profiles" / profile / name)
     for cfg in config_files:
         try:
             data = load_json5(cfg)
@@ -89,7 +92,7 @@ def main() -> None:
     cpp_text = (ROOT / "entry/src/main/cpp/napi_init.cpp").read_text(encoding="utf-8")
     dts_syms = set(re.findall(r"export\s+const\s+(\w+)\s*:", dts_text))
     cpp_syms = set(re.findall(r'\{\s*"(\w+)"\s*,\s*nullptr\s*,', cpp_text))
-    if dts_syms != cpp_syms:
+    if not dts_syms or dts_syms != cpp_syms:
         errors.append(f"NAPI symbol mismatch! Only in d.ts: {dts_syms - cpp_syms}; Only in cpp: {cpp_syms - dts_syms}")
     print(f"  [CHECK] Verified 100% NAPI symbol parity ({len(dts_syms)} native functions)")
 
@@ -107,7 +110,7 @@ def main() -> None:
             print(f"  - {e}")
         sys.exit(1)
 
-    print("\nALL INTEGRITY CHECKS PASSED! Ready for DevEco Studio 5 / 6 / 7.")
+    print("\nStatic checks passed. Device build and signing are separate checks.")
 
 
 if __name__ == "__main__":
