@@ -73,3 +73,4 @@ export const launchBox64ForkChild: (
 ) => string;
 
 export const clearArchiveCache: () => void;
+export const expandWebPackage: (source: string, destination: string) => Promise<string>;

@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 690" fill="#202948">
+<defs>
+<radialGradient id="sun"><stop stop-color="#ffffe4"/><stop offset=".28" stop-color="#fff4c2"/><stop offset=".29" stop-color="#ffb08d" stop-opacity=".76"/><stop offset="1" stop-color="#ffaf89" stop-opacity="0"/></radialGradient>
+<pattern id="water" width="168" height="35" patternUnits="userSpaceOnUse"><path d="M5 3h55l-14 2H5M60 14h102l-40 2H88M25 24h36l-7 1H0" fill="#feddb5" opacity=".48"/></pattern>
+<pattern id="windows" width="54" height="30" patternUnits="userSpaceOnUse"><path d="M3 2h9v10H3m15 0h6v-8h-6m17 0h12v9H35" fill="#ffdda8"/></pattern>
+</defs>
+<circle cx="750" cy="363" r="230" fill="url(#sun)"/>
+<path d="M0 366L162 252 236 286 321 263 510 376 620 404 844 408 970 339 1200 277V490H0" fill="#645076"/>
+<path d="M0 410H1200V690H0" fill="#414c7a"/><path d="M0 410H1200V575H0" fill="url(#water)"/>
+<path d="M630 411l108-6 134 7-145 3 104 8-169 3 138 6-82 7 96 8-150 5" fill="#ffd19c" opacity=".8"/>
+<path d="M0 420V330h190v-40h90v84h51v-22h65v38h77v18h122v14"/><path fill="url(#windows)" d="M40 355h235v51H40M305 395h110v13H305"/>
+<path d="M0 510L1200 443v247H0"/><path d="M0 578l1200-121v11L0 617" fill="#f5ba79"/>
+<path d="M0 0h1200L0 135M0 179L1200 16v10L0 201M47 0h35v540H47M1030 0h16v460h-16"/>
+<path d="M0 237Q373 284 1200 48M0 222Q373 245 1200 44" fill="none" stroke="#25283e" stroke-width="3"/>
+<path d="M498 56v63h108V42" fill="none" stroke="#202948" stroke-width="5"/>
+<rect x="453" y="112" width="198" height="68" rx="4"/>
+<text x="552" y="158" fill="#ffe9c6" font-size="34" text-anchor="middle" font-family="serif">白　岬　02</text>
+<path d="M900 183q21-9 31 1 7-13 26-14-14 4-25 21-12-10-32-8M844 213q14-6 20 0 6-8 20-10-14 6-18 16"/>
+</svg>

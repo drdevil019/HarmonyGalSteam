@@ -1,4 +1,5 @@
 #include "archive_formats.h"
+#include "web_package.h"
 #include "crash_guard.h"
 #include "steam_crypto.h"
 #include "vn_renderer.h"
@@ -25,6 +26,47 @@ std::string GetStringArg(napi_env env, napi_value val) {
         napi_get_value_string_utf8(env, val, out.data(), len + 1, &len);
     }
     return out;
+}
+
+struct PackageJob {
+    std::string source, dest, result;
+    napi_deferred deferred = nullptr;
+    napi_async_work work = nullptr;
+};
+void UnzipWorker(napi_env, void* ptr) {
+    auto* job = static_cast<PackageJob*>(ptr);
+    try {
+        job->result = harmonygal::ExpandWebPackage(job->source, job->dest);
+    } catch (...) {
+        job->result = "!memory";
+    }
+}
+void FinishUnzip(napi_env env, napi_status status, void* ptr) {
+    auto* job = static_cast<PackageJob*>(ptr);
+    napi_value result;
+    napi_create_string_utf8(env, status == napi_ok ? job->result.c_str() : "!worker", NAPI_AUTO_LENGTH, &result);
+    napi_resolve_deferred(env, job->deferred, result);
+    napi_delete_async_work(env, job->work);
+    delete job;
+}
+napi_value ExpandWeb(napi_env env, napi_callback_info info) {
+    napi_value args[2], promise, name;
+    size_t n=2;
+    napi_get_cb_info(env,info,&n,args,nullptr,nullptr);
+    auto* job = new PackageJob();
+    napi_create_promise(env,&job->deferred,&promise);
+    napi_create_string_utf8(env,"ExpandWeb",NAPI_AUTO_LENGTH,&name);
+    if (n==2) {
+        job->source=GetStringArg(env,args[0]);
+        job->dest=GetStringArg(env,args[1]);
+    }
+    if (n!=2 || napi_create_async_work(env,nullptr,name,UnzipWorker,FinishUnzip,job,&job->work)!=napi_ok ||
+        napi_queue_async_work(env,job->work)!=napi_ok) {
+        if (job->work) napi_delete_async_work(env,job->work);
+        napi_reject_deferred(env,job->deferred,name);
+        delete job;
+    }
+    return promise;
 }
 
 napi_value CreateArrayBuffer(napi_env env, const std::vector<uint8_t>& vec) {
@@ -431,6 +473,7 @@ static OH_NativeXComponent_Callback gXComponentCallback = {
 EXTERN_C_START
 static napi_value Init(napi_env env, napi_value exports) {
     napi_property_descriptor desc[] = {
+        { "expandWebPackage", nullptr, ExpandWeb, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "getEngineVersion", nullptr, GetEngineVersion, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "inspectArchive", nullptr, InspectArchive, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "extractArchiveEntry", nullptr, ExtractArchiveEntry, nullptr, nullptr, nullptr, napi_default, nullptr },
