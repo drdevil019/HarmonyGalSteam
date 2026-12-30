@@ -201,32 +201,32 @@ struct Index {
       .width('100%')
       .padding({ left: 16, right: 16 })
 
-      Row({ space: 8 }) {
+      Row({ space: 6 }) {
         Text(`全部 (${this.games.length})`)
-          .fontSize(12)
+          .fontSize(11)
           .fontColor(this.filterMode === 'all' ? '#FFFFFF' : '#9AA3C2')
           .backgroundColor(this.filterMode === 'all' ? '#7C5CFF' : '#181C2B')
-          .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+          .padding({ left: 10, right: 10, top: 6, bottom: 6 })
           .borderRadius(999)
           .onClick(() => {
             this.filterMode = 'all';
           })
 
-        Text('仅 Galgame / VN')
-          .fontSize(12)
+        Text('Galgame')
+          .fontSize(11)
           .fontColor(this.filterMode === 'vn' ? '#FFFFFF' : '#9AA3C2')
           .backgroundColor(this.filterMode === 'vn' ? '#7C5CFF' : '#181C2B')
-          .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+          .padding({ left: 10, right: 10, top: 6, bottom: 6 })
           .borderRadius(999)
           .onClick(() => {
             this.filterMode = 'vn';
           })
 
-        Text('已下载到手机')
-          .fontSize(12)
+        Text('已下载')
+          .fontSize(11)
           .fontColor(this.filterMode === 'installed' ? '#FFFFFF' : '#9AA3C2')
           .backgroundColor(this.filterMode === 'installed' ? '#7C5CFF' : '#181C2B')
-          .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+          .padding({ left: 10, right: 10, top: 6, bottom: 6 })
           .borderRadius(999)
           .onClick(() => {
             this.filterMode = 'installed';
@@ -235,7 +235,7 @@ struct Index {
         Blank()
 
         Text('🖥 Win容器')
-          .fontSize(12)
+          .fontSize(11)
           .fontWeight(FontWeight.Medium)
           .fontColor('#9EF0D0')
           .backgroundColor('#1A3238')

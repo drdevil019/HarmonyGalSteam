@@ -26,6 +26,10 @@ struct WinContainerPage {
   private webController: webview.WebviewController = new webview.WebviewController();
 
   @State cfg: WineContainerConfig = WinePrefixManager.getInstance().getConfig();
+  @State winVersion: string = 'Windows 10 (x64)';
+  @State winLocale: string = 'ja_JP.CP932';
+  @State winRes: string = '1280x720';
+  @State hostUrlText: string = 'http://127.0.0.1:8765';
   @State summary: DriveCSummary = WinePrefixManager.getInstance().getSummary();
   @State scannedExes: PeInspectionResult[] = [];
   @State targetAppId: number = 0;
@@ -38,6 +42,10 @@ struct WinContainerPage {
 
   aboutToAppear(): void {
     this.cfg = WinePrefixManager.getInstance().getConfig();
+    this.winVersion = this.cfg.windowsVersion;
+    this.winLocale = this.cfg.locale;
+    this.winRes = this.cfg.resolution;
+    this.hostUrlText = this.cfg.wineHostUrl;
     this.summary = WinePrefixManager.getInstance().getSummary();
     const params = router.getParams() as WinContainerParams | undefined;
     if (params !== undefined) {
@@ -91,19 +99,27 @@ struct WinContainerPage {
   }
 
   private saveContainerSettings(): void {
+    this.cfg.windowsVersion = this.winVersion;
+    this.cfg.locale = this.winLocale;
+    this.cfg.resolution = this.winRes;
+    this.cfg.wineHostUrl = this.hostUrlText.trim();
     WinePrefixManager.getInstance().saveConfig(this.cfg);
-    this.statusMsg = `✅ 容器配置已写入 system.reg（${this.cfg.windowsVersion} · ${this.cfg.locale} · ${this.cfg.resolution}）`;
+    this.statusMsg = `✅ 容器配置已写入 system.reg（${this.winVersion} · ${this.winLocale} · ${this.winRes}）`;
     promptAction.showToast({ message: 'Windows 容器配置已保存' });
   }
 
   private launchWindowsDesktop(): void {
-    const host = this.cfg.wineHostUrl.trim().replace(/\/+$/, '');
+    const host = this.hostUrlText.trim().replace(/\/+$/, '');
     if (host.length === 0) {
       promptAction.showToast({ message: '请先填写 Windows / Linux-Wine 宿主地址' });
       return;
     }
+    this.cfg.windowsVersion = this.winVersion;
+    this.cfg.locale = this.winLocale;
+    this.cfg.resolution = this.winRes;
+    this.cfg.wineHostUrl = host;
     WinePrefixManager.getInstance().saveConfig(this.cfg);
-    const query = this.targetAppId > 0 ? `?appId=${this.targetAppId}&locale=${encodeURIComponent(this.cfg.locale)}` : `?locale=${encodeURIComponent(this.cfg.locale)}`;
+    const query = this.targetAppId > 0 ? `?appId=${this.targetAppId}&locale=${encodeURIComponent(this.winLocale)}` : `?locale=${encodeURIComponent(this.winLocale)}`;
     this.desktopUrl = `${host}/stream/view${query}`;
     this.desktopActive = true;
     this.setLandscape(true);
@@ -248,39 +264,39 @@ struct WinContainerPage {
 
               Row({ space: 8 }) {
                 Text('系统版本：').fontSize(12).fontColor('#9AA3C2')
-                this.optPill('Win10 x64', this.cfg.windowsVersion === 'Windows 10 (x64)', () => {
-                  this.cfg.windowsVersion = 'Windows 10 (x64)';
+                this.optPill('Win10 x64', this.winVersion === 'Windows 10 (x64)', () => {
+                  this.winVersion = 'Windows 10 (x64)';
                 })
-                this.optPill('Win11 x64', this.cfg.windowsVersion === 'Windows 11 (x64)', () => {
-                  this.cfg.windowsVersion = 'Windows 11 (x64)';
+                this.optPill('Win11 x64', this.winVersion === 'Windows 11 (x64)', () => {
+                  this.winVersion = 'Windows 11 (x64)';
                 })
-                this.optPill('Win7 x86', this.cfg.windowsVersion === 'Windows 7 (x86)', () => {
-                  this.cfg.windowsVersion = 'Windows 7 (x86)';
+                this.optPill('Win7 x86', this.winVersion === 'Windows 7 (x86)', () => {
+                  this.winVersion = 'Windows 7 (x86)';
                 })
               }
               .width('100%')
 
               Row({ space: 8 }) {
                 Text('转区编码：').fontSize(12).fontColor('#9AA3C2')
-                this.optPill('日区 Shift-JIS', this.cfg.locale === 'ja_JP.CP932', () => {
-                  this.cfg.locale = 'ja_JP.CP932';
+                this.optPill('日区 Shift-JIS', this.winLocale === 'ja_JP.CP932', () => {
+                  this.winLocale = 'ja_JP.CP932';
                 })
-                this.optPill('简中 GBK', this.cfg.locale === 'zh_CN.CP936', () => {
-                  this.cfg.locale = 'zh_CN.CP936';
+                this.optPill('简中 GBK', this.winLocale === 'zh_CN.CP936', () => {
+                  this.winLocale = 'zh_CN.CP936';
                 })
-                this.optPill('UTF-8', this.cfg.locale === 'en_US.UTF-8', () => {
-                  this.cfg.locale = 'en_US.UTF-8';
+                this.optPill('UTF-8', this.winLocale === 'en_US.UTF-8', () => {
+                  this.winLocale = 'en_US.UTF-8';
                 })
               }
               .width('100%')
 
               Row({ space: 8 }) {
                 Text('分辨率：').fontSize(12).fontColor('#9AA3C2')
-                this.optPill('1280×720', this.cfg.resolution === '1280x720', () => {
-                  this.cfg.resolution = '1280x720';
+                this.optPill('1280×720', this.winRes === '1280x720', () => {
+                  this.winRes = '1280x720';
                 })
-                this.optPill('1920×1080', this.cfg.resolution === '1920x1080', () => {
-                  this.cfg.resolution = '1920x1080';
+                this.optPill('1920×1080', this.winRes === '1920x1080', () => {
+                  this.winRes = '1920x1080';
                 })
               }
               .width('100%')
@@ -290,26 +306,26 @@ struct WinContainerPage {
                   .fontSize(12)
                   .fontColor('#9AA3C2')
                   .layoutWeight(1)
-                this.optPill('USB 直连', this.cfg.wineHostUrl === 'http://127.0.0.1:8765', () => {
-                  this.cfg.wineHostUrl = 'http://127.0.0.1:8765';
+                this.optPill('USB 直连', this.hostUrlText === 'http://127.0.0.1:8765', () => {
+                  this.hostUrlText = 'http://127.0.0.1:8765';
                 })
-                this.optPill('局域网', this.cfg.wineHostUrl !== 'http://127.0.0.1:8765', () => {
-                  this.cfg.wineHostUrl = 'http://192.168.1.100:8765';
+                this.optPill('局域网', this.hostUrlText !== 'http://127.0.0.1:8765', () => {
+                  this.hostUrlText = 'http://192.168.1.100:8765';
                 })
               }
               .width('100%')
-              TextInput({ text: this.cfg.wineHostUrl, placeholder: 'http://192.168.1.50:8765' })
+              TextInput({ text: this.hostUrlText, placeholder: 'http://192.168.1.50:8765' })
                 .height(40)
                 .fontSize(13)
                 .fontColor('#FFFFFF')
                 .backgroundColor('#101320')
                 .borderRadius(8)
                 .onChange((v: string) => {
-                  this.cfg.wineHostUrl = v;
+                  this.hostUrlText = v;
                 })
 
               Row({ space: 10 }) {
-                Button('💾 保存容器配置')
+                Button('💾 保存配置')
                   .layoutWeight(1)
                   .height(40)
                   .fontSize(13)
@@ -318,8 +334,8 @@ struct WinContainerPage {
                   .borderRadius(10)
                   .onClick(() => this.saveContainerSettings())
 
-                Button('▶ 启动 Windows 容器桌面')
-                  .layoutWeight(1.3)
+                Button('▶ 启动容器桌面')
+                  .layoutWeight(1.2)
                   .height(40)
                   .fontSize(13)
                   .fontWeight(FontWeight.Bold)
