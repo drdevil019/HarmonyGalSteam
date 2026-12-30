@@ -214,7 +214,7 @@ struct Index {
 
       // Search & Filter Bar
       Row({ space: 8 }) {
-        TextInput({ placeholder: '搜索 Galgame / 输入 #AppID 直下正版...', text: this.searchKeyword })
+        TextInput({ placeholder: '搜索 Galgame 或输入 #AppID 直下', text: this.searchKeyword })
           .layoutWeight(1)
           .height(38)
           .backgroundColor('#181C2B')
