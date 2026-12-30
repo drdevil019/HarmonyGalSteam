@@ -273,7 +273,7 @@ export class VnAssetResolver {
     return null;
   }
 
-  discoverEntryScript(preferredEntryFile: string, gameTitle: string): DiscoveredScenario | null {
+  discoverEntryScript(preferredEntryFile: string): DiscoveredScenario | null {
     // 1. Preferred loose script file
     if (preferredEntryFile.length > 0 && !this.installPath.startsWith('rawfile://')) {
       const fullPath = `${this.installPath}/${preferredEntryFile}`;
@@ -337,35 +337,6 @@ export class VnAssetResolver {
           };
         }
       }
-    }
-
-    // 4. Real-CG interactive gallery fallback if scripts are encrypted with custom DRM
-    if (this.realAssetCount > 0) {
-      const sampleKeys: string[] = [];
-      const looseKeys = Array.from(this.looseImages.keys());
-      for (let i = 0; i < looseKeys.length && sampleKeys.length < 8; i++) {
-        if (looseKeys[i].includes('.')) {
-          sampleKeys.push(looseKeys[i]);
-        }
-      }
-      const archKeys = Array.from(this.archiveImages.keys());
-      for (let i = 0; i < archKeys.length && sampleKeys.length < 8; i++) {
-        if (archKeys[i].includes('.')) {
-          sampleKeys.push(archKeys[i]);
-        }
-      }
-      const lines: string[] = ['*start'];
-      for (let i = 0; i < sampleKeys.length; i++) {
-        lines.push(`[bg storage="${sampleKeys[i]}"]`);
-        lines.push(`【系统】「已从《${gameTitle}》真实游戏档案中解码原版 CG (${i + 1}/${sampleKeys.length})：${sampleKeys[i]}。点击右侧“鉴赏”可浏览全部已解包原版图片，或连接 PC Companion 串流运行专有加密可执行体。」[p]`);
-      }
-      lines.push('[end]');
-      return {
-        scriptName: 'cg_preview.ks',
-        scriptText: lines.join('\n'),
-        sourceLabel: `原版资源解码 (${this.realAssetCount} 张)`,
-        realAssetCount: this.realAssetCount
-      };
     }
 
     return null;
@@ -503,6 +474,7 @@ export class VnAssetResolver {
       }
     }
 
+    if (this.appId!==9999001) return null;
     // Built-in bundled rawfile audio fallback for demo / ambient BGM & UI SE
     if (channel === 'bgm') {
       if (norm.includes('shrine') || norm.includes('autumn') || norm.includes('senren') || norm.includes('koto')) {
@@ -565,7 +537,7 @@ export class VnAssetResolver {
         addReal(archKeys[i]);
       }
     }
-    if (items.length === 0) {
+    if (!items.length && this.appId===9999001) {
       items.push({ id: 'cg_shrine', label: '穗织神社 · 红叶鸟居', source: $rawfile('vn_assets/bg_shrine_autumn.png') });
       items.push({ id: 'cg_sakura', label: '樱花坡道 · 黄昏时刻', source: $rawfile('vn_assets/bg_sakura_evening.png') });
       items.push({ id: 'cg_school', label: '教学楼 · 晨光走廊', source: $rawfile('vn_assets/bg_school_morning.png') });
@@ -582,6 +554,7 @@ export class VnAssetResolver {
         return real;
       }
     }
+    if (this.appId!==9999001) return '';
     const lower = bgKey.toLowerCase();
     if (
       lower.includes('shrine') ||
@@ -613,6 +586,7 @@ export class VnAssetResolver {
     if (real !== null) {
       return real;
     }
+    if (this.appId!==9999001) return null;
     const lower = spriteKey.toLowerCase();
     if (
       lower.includes('murasame') ||

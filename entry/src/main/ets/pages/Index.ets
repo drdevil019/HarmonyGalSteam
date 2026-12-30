@@ -162,14 +162,19 @@ struct Index {
           g.cloudSyncStatus = 'conflict';
           conflictGames++;
         } else {
-          await cloud.executeSyncPlan(this.session, plan);
+          const result = await cloud.executeSyncPlan(this.session, plan);
+          if (result.errors.length || result.conflictCount) {
+            g.cloudSyncStatus = result.conflictCount ? 'conflict' : 'failed';
+            conflictGames++;
+            continue;
+          }
           g.cloudSyncStatus = 'synced';
           g.lastCloudSyncAt = Date.now();
           syncedGames++;
         }
       }
       promptAction.showToast({
-        message: `批量云同步完成：成功 ${syncedGames} 款${conflictGames > 0 ? `，冲突 ${conflictGames} 款` : ''}`
+        message: `批量云同步完成：成功 ${syncedGames} 款${conflictGames > 0 ? `，冲突或失败 ${conflictGames} 款` : ''}`
       });
     } catch (err) {
       promptAction.showToast({ message: `云同步出错：${String(err)}` });
@@ -211,6 +216,9 @@ struct Index {
       }
       .width('100%')
       .padding({ left: 16, right: 16, top: 14 })
+
+      Button('离线游戏库  ·  下载完整版 / 导入 ZIP').height(38).backgroundColor('#315586')
+        .onClick(() => { router.pushUrl({ url: 'pages/OfflinePage' }); })
 
       // Search & Filter Bar
       Row({ space: 8 }) {

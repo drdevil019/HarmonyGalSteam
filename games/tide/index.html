@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>潮汐末班车</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#fff8e5;background:#0d1b38;font:clamp(15px,2.4vmin,23px)/1.65 sans-serif;overflow:hidden}
+#sky,.station{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+#sky{background:linear-gradient(#152657,#976594 42%,#f8b68b 65%,#484976 65%,#152747);transition:filter 1s}
+#sky.night{filter:hue-rotate(-42deg) brightness(.55)}#sky.sun{filter:sepia(.4) brightness(1.3)}
+#lin{position:absolute;bottom:-8%;right:7%;height:101%;max-width:80%;filter:drop-shadow(-10px 9px 25px #161a3477);transition:transform .6s}
+#lin.away{transform:translateX(140%)}header,main,footer{position:absolute;left:max(4vw,env(safe-area-inset-left));right:max(4vw,env(safe-area-inset-right))}
+header{top:6%;letter-spacing:.18em;font-family:serif;text-shadow:0 1px 4px #0c1436}
+main{bottom:max(4%,env(safe-area-inset-bottom));background:linear-gradient(105deg,#101835f7,#172046eb);border:1px solid #ffdeae70;border-radius:3px 24px;padding:1em 1.6em;max-height:78%;overflow:auto;box-shadow:0 15px 80px #07122970}
+b{color:#fed6a8;letter-spacing:.16em}p{margin:.35em 0 .6em;white-space:pre-line}footer{top:23%;right:44%;display:none}
+h1{font:500 clamp(25px,5vw,82px)/1.25 serif;letter-spacing:.09em;margin:.22em 0;text-shadow:0 5px 20px #343253}
+small{font-size:.66em;letter-spacing:.28em}button{font:inherit;cursor:pointer;color:inherit;border:1px solid #b0cada66;border-radius:8px;background:#21355c;padding:.35em .9em;min-height:38px;touch-action:manipulation}
+button:active,button:hover{background:#46567f}button:disabled{opacity:.5}#actions,nav{display:flex;flex-wrap:wrap;gap:.4em}
+#actions button{flex:auto;background:#ffe1b8;color:#302542;font-weight:600}
+#actions button:active{background:#ffa478}nav{margin-top:.65em;font-size:.82em;align-items:center}#msg{color:#abdbe6;margin-left:auto}
+@media (orientation:portrait){#lin{right:-5%;height:75%;bottom:13%}footer{top:13%;right:5%}h1{font-size:10vw}main{padding:.85em;max-height:65%}#actions button{flex:1 0 100%}}
+@media (max-height:460px){main{padding:.55em 1em}nav{margin-top:.35em}button{min-height:31px}header{top:3%}footer{top:14%}}
+</style>
+<div id="sky"><img class="station" src="art/platform.svg" alt=""></div>
+<img id="lin" src="art/lin.svg" alt="穿蓝外套的林澈">
+<header id="clock"></header>
+<footer id="cover"><small>L A S T　T I D E</small><h1>潮汐末班车</h1>白岬线　·　终点之前</footer>
+<main><b id="who"></b><p id="line" aria-live="polite"></p><div id="actions"></div>
+<nav><button id="save">存档</button><button id="load">读档</button><button id="back">回退</button><button id="title">标题</button><span id="msg"></span></nav></main>
+<script src="story.js"></script>
+</html>

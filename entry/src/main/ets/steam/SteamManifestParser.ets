@@ -122,9 +122,9 @@ export class SteamManifestParser {
           while (end > 0 && plain[end - 1] === 0) {
             end--;
           }
-          filename = Utf8Codec.decode(plain.slice(0, end)).replace(/\\/g, '/').replace(/^\/+/, '');
+          filename = Utf8Codec.decode(plain.slice(0, end)).replace(/\\/g, '/');
         } else {
-          filename = rawName.replace(/\\/g, '/').replace(/^\/+/, '');
+          filename = rawName.replace(/\\/g, '/');
         }
       } else if (f.fieldNumber === 2) {
         size = f.asNumber();

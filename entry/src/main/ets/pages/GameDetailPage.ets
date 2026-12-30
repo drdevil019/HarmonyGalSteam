@@ -114,15 +114,13 @@ struct GameDetailPage {
     if (this.game === null || this.busy) {
       return;
     }
-    let session = SteamAuthService.getInstance().getSession();
-    if (session === null) {
-      session = await SteamAuthService.getInstance().createDemoSession();
-      AppStorage.setOrCreate(AppStorageKeys.SESSION, session);
+    const session=SteamAuthService.getInstance().getSession();
+    if (!session || session.isDemoMode) {
+      this.statusNotice='请先登录拥有本作的 Steam 账号。无需登录的完整游戏在首页「离线游戏库」。';
+      return;
     }
-    this.busy = true;
-    this.statusNotice = session.isDemoMode
-      ? '正在将内置视觉小说测试包写入手机沙盒...'
-      : '正在连接 Steam CM 服务器、校验 PICS 令牌并拉取 Depot 清单...';
+    this.busy=true;
+    this.statusNotice='正在请求正版游戏的 Depot 清单…';
     const targetGame = this.game;
     const downloader = SteamDepotDownloader.getInstance();
     const task = await downloader.downloadGameToPhone(session, targetGame.appId, targetGame.zhName, (updated: DownloadTask) => {
@@ -148,67 +146,13 @@ struct GameDetailPage {
       targetGame.installPath = task.targetDir;
       targetGame.installedSizeBytes = Math.max(task.downloadedBytes, 65536);
       this.game = targetGame;
-      this.statusNotice = `✅ 已下载到手机沙盒（${FileUtils.formatBytes(targetGame.installedSizeBytes)}），点击「立即游玩」即可进入全屏画面！`;
+      this.statusNotice = `✅ 已下载到手机沙盒（${FileUtils.formatBytes(targetGame.installedSizeBytes)}），文件已校验。能否启动取决于引擎支持。`;
       this.syncGameInstalledIntoStore(targetGame);
       this.analyzeInstalledEngine();
-      promptAction.showToast({ message: `《${targetGame.zhName}》已下载到手机，可点击立即游玩！` });
+      promptAction.showToast({ message: `《${targetGame.zhName}》已下载并校验。` });
     } else {
-      this.statusNotice = `❌ Steam 下载失败：${task.errorMessage || task.status}\n提示：若当前 Steam 账号未购买此游戏或网络受限，可点击下方「安装离线剧情测试包」或通过「PC Companion」从电脑同步。`;
+      this.statusNotice = `❌ Steam 下载失败：${task.errorMessage || task.status}`;
       promptAction.showToast({ message: `下载未完成：${task.errorMessage || task.status}` });
-    }
-  }
-
-  private async installOfflineDemoPackage(): Promise<void> {
-    if (this.game === null || this.busy) {
-      return;
-    }
-    this.busy = true;
-    this.statusNotice = `正在为《${this.game.zhName}》写入高清和风/校园视觉小说测试包...`;
-    const targetGame = this.game;
-    const task = await SteamDepotDownloader.getInstance().stageOfflineDemoPackage(
-      targetGame.appId,
-      targetGame.zhName,
-      (updated: DownloadTask) => {
-        this.currentTask = updated;
-      }
-    );
-    this.busy = false;
-    if (task.status === 'completed') {
-      targetGame.installedOnPhone = true;
-      targetGame.installPath = task.targetDir;
-      targetGame.installedSizeBytes = Math.max(task.downloadedBytes, 65536);
-      this.game = targetGame;
-      this.statusNotice = '✅ 离线高清测试包已就绪，点击「立即游玩」体验完整立绘与场景画面！';
-      this.syncGameInstalledIntoStore(targetGame);
-      this.analyzeInstalledEngine();
-      promptAction.showToast({ message: `《${targetGame.zhName}》测试包已安装！` });
-    }
-  }
-
-  private async pullFromCompanion(): Promise<void> {
-    if (this.game === null || this.busy) {
-      return;
-    }
-    this.busy = true;
-    const targetDir = this.game.installPath.length > 0 && !this.game.installPath.startsWith('rawfile://')
-      ? this.game.installPath
-      : SteamDepotDownloader.getInstance().getGameDir(this.game.appId);
-    this.statusNotice = '正在从 PC Companion 局域网伴侣拉取游戏脚本与资产...';
-    const ok = await CompatLayerAdapter.getInstance().pullCompanionScenarioBundle(
-      this.game.appId,
-      targetDir
-    );
-    this.busy = false;
-    if (ok) {
-      this.game.installedOnPhone = true;
-      this.game.installPath = targetDir;
-      this.statusNotice = '✅ 已通过 PC Companion 成功同步到手机沙盒！';
-      this.syncGameInstalledIntoStore(this.game);
-      this.analyzeInstalledEngine();
-      promptAction.showToast({ message: '已从 PC Companion 同步成功！' });
-    } else {
-      this.statusNotice = '⚠ 未连接到 PC Companion，请先在「设置」中配置电脑端局域网 IP 并启动 companion/harmony_gal_companion.py。';
-      promptAction.showToast({ message: 'PC Companion 连接失败' });
     }
   }
 
@@ -240,7 +184,18 @@ struct GameDetailPage {
         const decoded = decodeURIComponent(uri);
         const slash = decoded.lastIndexOf('/');
         const baseName = slash >= 0 ? decoded.substring(slash + 1) : `asset_${i}.bin`;
+        if (!baseName || baseName==='..' || baseName==='.' || baseName.includes('\\') || baseName.startsWith('.harmonygal_')) {
+          throw new Error('文件名无效');
+        }
+        if (baseName.toLowerCase().endsWith('.zip')) {
+          this.statusNotice='请从首页「离线游戏库」导入 ZIP 以保留子目录';
+          this.busy=false;
+          return;
+        }
         const destPath = `${targetDir}/${baseName}`;
+        if (FileUtils.exists(destPath) || FileUtils.exists(targetDir+'/.harmonygal_receipt.json')) {
+          throw new Error('不能覆盖已有文件或混入 Steam 安装');
+        }
         this.statusNotice = `正在导入本地 PC 游戏文件 (${i + 1}/${uris.length})：${baseName}...`;
         const srcFile = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
         const dstFile = fileIo.openSync(
@@ -268,7 +223,7 @@ struct GameDetailPage {
       targetGame.installedSizeBytes = Math.max(targetGame.installedSizeBytes, totalCopied);
       this.game = targetGame;
       this.busy = false;
-      this.statusNotice = `✅ 已导入 ${copiedFiles} 个 PC 原版游戏文件（${FileUtils.formatBytes(totalCopied)}），点击「立即游玩」即可用原生内核运行！`;
+      this.statusNotice = `✅ 已导入 ${copiedFiles} 个 PC 原版游戏文件（${FileUtils.formatBytes(totalCopied)}），仅支持部分脚本，网页游戏请从离线游戏库导入 ZIP。`;
       this.syncGameInstalledIntoStore(targetGame);
       this.analyzeInstalledEngine();
       promptAction.showToast({ message: `成功导入 ${copiedFiles} 个游戏文件！` });
@@ -283,10 +238,10 @@ struct GameDetailPage {
     if (this.game === null || this.inspectingDepots) {
       return;
     }
-    let session = SteamAuthService.getInstance().getSession();
-    if (session === null) {
-      session = await SteamAuthService.getInstance().createDemoSession();
-      AppStorage.setOrCreate(AppStorageKeys.SESSION, session);
+    const session = SteamAuthService.getInstance().getSession();
+    if (!session || session.isDemoMode) {
+      this.statusNotice='请先登录 Steam 查询实际 Depot';
+      return;
     }
     this.inspectingDepots = true;
     try {
@@ -309,6 +264,8 @@ struct GameDetailPage {
       const res = await SteamDepotDownloader.getInstance().verifyInstalledGame(this.game.appId);
       this.statusNotice = res.summary;
       promptAction.showToast({ message: res.summary });
+    } catch (err) {
+      this.statusNotice=Logger.formatError(err);
     } finally {
       this.busy = false;
     }
@@ -341,6 +298,7 @@ struct GameDetailPage {
       return;
     }
 
+    if (this.busy) return;
     const mode = this.detected?.executionMode ?? 'native_vn';
     if (mode === 'arkweb_native' || this.game.appId === 9999002) {
       router.pushUrl({
@@ -365,7 +323,12 @@ struct GameDetailPage {
           return;
         }
       }
-      Logger.info('GameDetail', `Launching companion/native hybrid fallback for AppID=${this.game.appId}`);
+      this.statusNotice='当前运行环境无法执行本作的 Windows 程序。请使用作者提供的网页发行包。';
+      return;
+    }
+    if (!this.detected || !this.detected.entryFile) {
+      this.statusNotice='找不到支持的游戏入口，未启动。';
+      return;
     }
 
     router.pushUrl({
@@ -539,16 +502,6 @@ struct GameDetailPage {
                     .onClick(() => this.inspectOfficialDepots())
                 }
 
-                Button('🎭 测试')
-                  .layoutWeight(1)
-                  .height(34)
-                  .fontSize(11)
-                  .padding({ left: 4, right: 4 })
-                  .backgroundColor('#252C48')
-                  .fontColor('#E4E8F7')
-                  .borderRadius(10)
-                  .onClick(() => this.installOfflineDemoPackage())
-
                 Button('📂 导入')
                   .layoutWeight(1)
                   .height(34)
@@ -625,7 +578,7 @@ struct GameDetailPage {
                     .fontWeight(FontWeight.Bold)
                     .fontColor('#FFFFFF')
                     .layoutWeight(1)
-                  Text(`兼容度 ${this.detected.compatibilityScore}%`)
+                  Text('尚未验证通关')
                     .fontSize(12)
                     .fontWeight(FontWeight.Bold)
                     .fontColor(this.detected.compatibilityScore >= 85 ? '#2EE59D' : '#FFB703')
@@ -635,7 +588,7 @@ struct GameDetailPage {
                 Text(`运行模式：${this.detected.executionMode} · 入口：${this.detected.entryFile || '自动探测'}`)
                   .fontSize(11)
                   .fontColor('#9AA3C2')
-                Text(this.detected.notes)
+                Text(this.detected.executionMode==='arkweb_native'?'需要完整可离线运行的 HTML 资源。':(this.detected.executionMode==='native_vn'?'实验性脚本支持，不等同于完整原版引擎。':'本机缺少对应的 Windows 运行时。'))
                   .fontSize(12)
                   .fontColor('#C4CBE3')
               }

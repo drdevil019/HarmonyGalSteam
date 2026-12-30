@@ -299,6 +299,7 @@ export class ProtobufReader {
     let shift = 0n;
     while (this.offset < this.data.length) {
       const b = this.data[this.offset++];
+      if (shift===63n && b>1) throw new Error('Protobuf varint overflow');
       result |= BigInt(b & 0x7F) << shift;
       if ((b & 0x80) === 0) {
         return result;
@@ -340,6 +341,7 @@ export class ProtobufReader {
     const fields: ProtobufField[] = [];
     while (this.offset < this.data.length) {
       const tag = this.readVarint();
+      if (tag<8n || tag>0xFFFFFFFFn) throw new Error('Invalid protobuf tag');
       const fieldNumber = Number(tag >> 3n);
       const wireType = Number(tag & 0x07n);
       const field = new ProtobufField(fieldNumber, wireType);

@@ -14,7 +14,11 @@ const ETS_ROOT = path.join(ROOT, 'entry', 'src', 'main', 'ets');
 // Copy pure .ets modules into a temporary staging dir as .ts with explicit .ts relative imports
 // so Node v26 native TypeScript loader executes the exact ArkTS source directly!
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'harmonygal-ts-test-'));
+const platform = pathToFileURL(path.join(ROOT,'tests/platform.mjs')).href;
 const PURE_MODULES = [
+  'common/SandboxPath.ets','common/FileUtils.ets','common/Logger.ets',
+  'steam/SteamCloudProtocol.ets','steam/SteamCloudSyncService.ets','steam/InstallCheck.ets',
+  'runtime/SaveBridgeManager.ets','runtime/MvSave.ets','runtime/WebPackages.ets','runtime/WebRuntimeBridge.ets',
   'common/Constants.ets',
   'common/ProtobufCodec.ets',
   'common/VdfParser.ets',
@@ -62,14 +66,19 @@ for (const rel of PURE_MODULES) {
   });
   // Append .ts extension to relative ESM imports for Node v26 strict ESM resolution
   code = code.replace(/from\s+'(\.[^']+)'/g, "from '$1.ts'");
+  code = code.replace(/from '(?:@kit\.\w+|libgalengine\.so|\.\/SteamAuthService\.ts)'/g, `from '${platform}'`)
+    .replace('SteamCloudPlanner, SyncBaselineRecord', 'SteamCloudPlanner, type SyncBaselineRecord')
+    .replace("import { VnSaveSlot }", "import type { VnSaveSlot }")
+    .replace('import { MvChange }', 'import type { MvChange }');
   fs.writeFileSync(dstPath, code, 'utf8');
 }
 
 const loadMod = async (relTs) => import(pathToFileURL(path.join(tmpDir, relTs)).href);
 
-let passed = 0;
+let passed = 0, total = 0;
 async function test(name, fn) {
   try {
+    total++;
     await fn();
     passed++;
     console.log(`  [PASS] ${name}`);
@@ -468,5 +477,9 @@ ast = {
   assert.equal(asState.dialogueText.includes('高性能'), true);
 });
 
+const {runCloudTests} = await import('./test_cloud.mjs');
+await runCloudTests(test, loadMod, tmpDir);
+const {runPackageTests} = await import('./test_packages.mjs');
+await runPackageTests(test, loadMod, tmpDir);
 fs.rmSync(tmpDir, { recursive: true, force: true });
-console.log(`\nTotal passed: ${passed} / ${passed} ArkTS test suites`);
+console.log(`\nTotal passed: ${passed} / ${total} ArkTS test suites`);

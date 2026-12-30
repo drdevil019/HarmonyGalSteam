@@ -117,7 +117,7 @@ def main() -> None:
             print(f"  - {e}")
         sys.exit(1)
 
-    print("\nALL INTEGRITY CHECKS PASSED! Ready for DevEco Studio 5 / 6 / 7.")
+    print("\nStatic checks passed. Signing and device execution remain separate.")
 
 
 if __name__ == "__main__":

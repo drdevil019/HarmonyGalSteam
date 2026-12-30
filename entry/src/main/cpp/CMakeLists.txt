@@ -9,6 +9,7 @@ add_library(galengine SHARED
     napi_init.cpp
     steam_crypto.cpp
     archive_formats.cpp
+    web_package.cpp
     vn_renderer.cpp
     crash_guard.cpp
     thirdparty/zstddeclib.c
