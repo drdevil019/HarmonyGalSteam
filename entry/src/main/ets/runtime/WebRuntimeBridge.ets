@@ -1,6 +1,7 @@
 // ArkWeb Virtual Local Host & JS Steam Cloud Bridge for HTML5 / Tyrano / RPGM / WebGAL Galgames
 
 import { webview } from '@kit.ArkWeb';
+import { SandboxPath } from '../common/SandboxPath';
 import { FileUtils } from '../common/FileUtils';
 import { Logger } from '../common/Logger';
 import { SteamSession, UfsSaveRule } from '../model/SteamModels';
@@ -57,22 +58,22 @@ export class WebRuntimeBridge {
     if (!requestUrl.startsWith(prefix)) {
       return null;
     }
-    const rawRel = requestUrl.substring(prefix.length).split('?')[0].split('#')[0];
-    const cleanRel = decodeURIComponent(rawRel).replace(/\.\.\//g, '');
-    const fullPath = `${this.gameDir}/${cleanRel.length > 0 ? cleanRel : 'index.html'}`;
-
-    if (!FileUtils.exists(fullPath)) {
-      Logger.warn('WebRuntime', `Missing sandbox asset: ${fullPath}`);
-      return null;
-    }
-
-    const bytes = FileUtils.readBytes(fullPath);
     const resp = new WebResourceResponse();
-    resp.setResponseData(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+    try {
+      const relative = SandboxPath.webAsset(requestUrl.substring(prefix.length));
+      const bytes = FileUtils.readBytes(`${this.gameDir}/${relative}`);
+      resp.setResponseData(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+      resp.setResponseMimeType(WebRuntimeBridge.guessMimeType(relative));
+      resp.setResponseCode(200);
+      resp.setReasonMessage('OK');
+    } catch (_err) {
+      // Never let a missing/invalid local URL fall through to a network request.
+      resp.setResponseData('');
+      resp.setResponseMimeType('text/plain');
+      resp.setResponseCode(404);
+      resp.setReasonMessage('Not Found');
+    }
     resp.setResponseEncoding('utf-8');
-    resp.setResponseMimeType(WebRuntimeBridge.guessMimeType(fullPath));
-    resp.setResponseCode(200);
-    resp.setReasonMessage('OK');
     resp.setResponseIsReady(true);
     return resp;
   }

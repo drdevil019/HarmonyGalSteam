@@ -32,7 +32,7 @@ struct Index {
   };
 
   @State currentTab: number = 0;
-  @State games: SteamGame[] = [];
+  @StorageLink(AppStorageKeys.LIBRARY) games: SteamGame[] = [];
   @State filterMode: string = 'all'; // 'all' | 'vn' | 'installed'
   @State searchKeyword: string = '';
   @State loadingLibrary: boolean = false;
@@ -73,11 +73,10 @@ struct Index {
       } else {
         this.games = await lib.fetchOwnedGames(this.session);
       }
-      AppStorage.setOrCreate(AppStorageKeys.LIBRARY, this.games);
     } catch (err) {
       Logger.error('Index', `Library refresh failed: ${String(err)}`);
       promptAction.showToast({ message: `同步游戏库失败：${String(err)}` });
-      this.games = SteamLibraryService.getInstance().buildDemoLibrary();
+      this.games = SteamLibraryService.getInstance().buildDemoLibrary(true);
     } finally {
       this.loadingLibrary = false;
     }

@@ -80,7 +80,7 @@ struct GameDetailPage {
   }
 
   private async startDownloadToPhone(): Promise<void> {
-    if (this.game === null) {
+    if (this.game === null || this.busy) {
       return;
     }
     let session = SteamAuthService.getInstance().getSession();
@@ -107,10 +107,19 @@ struct GameDetailPage {
     if (task.status === 'completed') {
       targetGame.installedOnPhone = true;
       targetGame.installPath = task.targetDir;
-      targetGame.installedSizeBytes = Math.max(task.downloadedBytes, 65536);
+      targetGame.installedSizeBytes = task.downloadedBytes;
       this.game = targetGame;
       this.analyzeInstalledEngine();
-      promptAction.showToast({ message: `《${targetGame.zhName}》已下载到手机，可点击立即游玩！` });
+      const library = AppStorage.get<SteamGame[]>(AppStorageKeys.LIBRARY);
+      if (library !== undefined) {
+        const next = library.slice();
+        const index = next.findIndex((game: SteamGame) => game.appId === targetGame.appId);
+        if (index >= 0) {
+          next[index] = targetGame;
+          AppStorage.set(AppStorageKeys.LIBRARY, next);
+        }
+      }
+      promptAction.showToast({ message: session.isDemoMode ? '已准备离线示例剧本' : '游戏文件下载并校验完成' });
     } else {
       promptAction.showToast({ message: `下载未完成：${task.errorMessage || task.status}` });
     }
@@ -244,6 +253,7 @@ struct GameDetailPage {
                   .fontWeight(FontWeight.Bold)
                   .backgroundColor('#7C5CFF')
                   .borderRadius(12)
+                  .enabled(!this.busy)
                   .onClick(() => this.startDownloadToPhone())
               }
 

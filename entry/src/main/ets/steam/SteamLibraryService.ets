@@ -2,7 +2,7 @@
 
 import { http } from '@kit.NetworkKit';
 import { KNOWN_STEAM_GALGAMES, KnownGalgameEntry, SteamEndpoints, VN_GENRE_KEYWORDS } from '../common/Constants';
-import { FileUtils } from '../common/FileUtils';
+import { LocalInstall } from './LocalInstall';
 import { Logger } from '../common/Logger';
 import { SteamAchievement, SteamGame, SteamSession } from '../model/SteamModels';
 import { SteamCloudPlanner } from './SteamCloudPlanner';
@@ -86,32 +86,19 @@ export class SteamLibraryService {
     return false;
   }
 
-  private inspectLocalInstall(appId: number): [boolean, string, number] {
-    if (this.sandboxFilesDir.length === 0) {
-      return [false, '', 0];
-    }
-    const gameDir = `${this.sandboxFilesDir}/games/${appId}`;
-    if (!FileUtils.exists(gameDir)) {
-      return [false, '', 0];
-    }
-    const files = FileUtils.listFilesRecursive(gameDir);
-    if (files.length === 0) {
-      return [false, '', 0];
-    }
-    let totalSize = 0;
-    for (let i = 0; i < files.length; i++) {
-      totalSize += files[i].size;
-    }
-    return [true, gameDir, totalSize];
+  private inspectLocalInstall(appId: number, demo: boolean): [boolean, string, number] {
+    if (this.sandboxFilesDir.length === 0) return [false, '', 0];
+    return LocalInstall.inspect(LocalInstall.directory(this.sandboxFilesDir, appId, demo));
   }
 
   // Build built-in playable demo library + curated Steam Galgames for Demo Mode
-  buildDemoLibrary(): SteamGame[] {
+  buildDemoLibrary(builtInOnly: boolean = false): SteamGame[] {
     const games: SteamGame[] = [];
     for (let i = 0; i < KNOWN_STEAM_GALGAMES.length; i++) {
       const k = KNOWN_STEAM_GALGAMES[i];
       const isBuiltIn = k.appId === 9999001 || k.appId === 9999002;
-      const localCheck = this.inspectLocalInstall(k.appId);
+      if (builtInOnly && !isBuiltIn) continue;
+      const localCheck = this.inspectLocalInstall(k.appId, true);
       games.push({
         appId: k.appId,
         name: k.title,
@@ -128,8 +115,8 @@ export class SteamLibraryService {
         installPath: isBuiltIn ? `rawfile://sample_vn/${k.appId}` : localCheck[1],
         installedSizeBytes: isBuiltIn ? 2457600 : localCheck[2],
         cloudEnabled: k.cloudSupported,
-        cloudSyncStatus: isBuiltIn ? 'synced' : 'pending_download',
-        lastCloudSyncAt: Date.now() - 3600000,
+        cloudSyncStatus: 'unknown',
+        lastCloudSyncAt: 0,
         ufsRules: SteamCloudPlanner.extractUfsRulesFromVdf(k.appId, '')
       });
     }
@@ -192,9 +179,7 @@ export class SteamLibraryService {
       const games: SteamGame[] = [];
 
       // Always prepend the 2 built-in playable test titles so user can verify engine playback anytime
-      const builtInDemo = this.buildDemoLibrary().filter(
-        (g: SteamGame) => g.appId === 9999001 || g.appId === 9999002
-      );
+      const builtInDemo = this.buildDemoLibrary(true);
       for (let i = 0; i < builtInDemo.length; i++) {
         games.push(builtInDemo[i]);
       }
@@ -202,7 +187,7 @@ export class SteamLibraryService {
       for (let i = 0; i < apiGames.length; i++) {
         const g = apiGames[i];
         const known = this.findKnownGalgame(g.appid);
-        const localCheck = this.inspectLocalInstall(g.appid);
+        const localCheck = this.inspectLocalInstall(g.appid, false);
         const rawName = g.name !== undefined ? g.name : `Steam App ${g.appid}`;
 
         games.push({
@@ -219,7 +204,7 @@ export class SteamLibraryService {
           installPath: localCheck[1],
           installedSizeBytes: localCheck[2],
           cloudEnabled: known !== null ? known.cloudSupported : true,
-          cloudSyncStatus: localCheck[0] ? 'synced' : 'unknown',
+          cloudSyncStatus: 'unknown',
           lastCloudSyncAt: 0,
           ufsRules: SteamCloudPlanner.extractUfsRulesFromVdf(g.appid, '')
         });

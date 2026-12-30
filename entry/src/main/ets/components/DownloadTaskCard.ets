@@ -22,9 +22,9 @@ export struct DownloadTaskCard {
       case 'verifying':
         return '正在校验 SHA-1 完整性...';
       case 'paused':
-        return '已暂停（支持断点续传）';
+        return '已暂停，重新下载时复用已校验文件';
       case 'completed':
-        return '已下载至鸿蒙沙盒，可立即游玩';
+        return '下载任务已完成';
       case 'failed':
         return `下载异常：${this.task.errorMessage}`;
       default:
