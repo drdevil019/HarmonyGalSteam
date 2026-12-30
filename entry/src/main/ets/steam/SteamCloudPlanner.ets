@@ -23,8 +23,11 @@ export class SteamCloudPlanner {
     const rules: UfsSaveRule[] = [];
     if (vdfText.trim().length > 0) {
       const root = VdfParser.parseText(vdfText);
-      // AppInfo VDF either has top-level `ufs` or `<appId> -> ufs`
-      let ufsNode: VdfNode | null = root.getPath(['ufs', 'savefiles']);
+      // Real Steam PICS AppInfo VDF wraps everything under `"appinfo" -> "ufs" -> "savefiles"`
+      let ufsNode: VdfNode | null = root.getPath(['appinfo', 'ufs', 'savefiles']);
+      if (ufsNode === null) {
+        ufsNode = root.getPath(['ufs', 'savefiles']);
+      }
       if (ufsNode === null) {
         ufsNode = root.getPath([String(appId), 'ufs', 'savefiles']);
       }

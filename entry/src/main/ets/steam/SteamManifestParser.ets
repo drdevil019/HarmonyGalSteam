@@ -122,9 +122,9 @@ export class SteamManifestParser {
           while (end > 0 && plain[end - 1] === 0) {
             end--;
           }
-          filename = Utf8Codec.decode(plain.slice(0, end)).replace(/\\/g, '/');
+          filename = Utf8Codec.decode(plain.slice(0, end)).replace(/\\/g, '/').replace(/^\/+/, '');
         } else {
-          filename = rawName.replace(/\\/g, '/');
+          filename = rawName.replace(/\\/g, '/').replace(/^\/+/, '');
         }
       } else if (f.fieldNumber === 2) {
         size = f.asNumber();
@@ -139,7 +139,18 @@ export class SteamManifestParser {
         // repeated ChunkData chunks = 6
         chunks.push(SteamManifestParser.parseChunkData(f.asBytes()));
       } else if (f.fieldNumber === 7) {
-        linkTarget = f.asString();
+        const rawLink = f.asString();
+        if (filenamesEncrypted && decryptFilename !== undefined && rawLink.length > 0) {
+          const decoded = Base64Codec.decode(rawLink);
+          const plain = decryptFilename(decoded);
+          let end = plain.length;
+          while (end > 0 && plain[end - 1] === 0) {
+            end--;
+          }
+          linkTarget = Utf8Codec.decode(plain.slice(0, end)).replace(/\\/g, '/');
+        } else {
+          linkTarget = rawLink;
+        }
       }
     }
 

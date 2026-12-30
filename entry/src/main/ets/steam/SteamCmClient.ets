@@ -219,9 +219,9 @@ export class SteamCmClient {
     const resp = await this.sendAndWait(SteamEMsg.CLIENT_LOGON, header, body, 15000);
     if (resp.emsg === SteamEMsg.CLIENT_LOGON_RESPONSE) {
       const fields = new ProtobufReader(resp.body).readAllFields();
-      const eresult = ProtobufReader.findFirst(fields, 1)?.asNumber() ?? 2;
+      const eresult = ProtobufReader.findFirst(fields, 1)?.asInt32() ?? 2;
       const hbField = ProtobufReader.findFirst(fields, 3) ?? ProtobufReader.findFirst(fields, 2);
-      const hbSec = hbField !== null ? hbField.asNumber() : 30;
+      const hbSec = hbField !== null ? hbField.asInt32() : 30;
       if (eresult === 1) {
         this.loggedOn = true;
         this.clientSessionId = resp.header.clientSessionId;

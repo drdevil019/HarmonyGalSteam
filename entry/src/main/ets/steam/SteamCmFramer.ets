@@ -104,7 +104,7 @@ export class SteamCmFramer {
       if (f.fieldNumber === 1) {
         header.steamId = f.asBigInt();
       } else if (f.fieldNumber === 2) {
-        header.clientSessionId = f.asNumber();
+        header.clientSessionId = f.asInt32();
       } else if (f.fieldNumber === 10) {
         header.jobIdSource = f.asBigInt();
       } else if (f.fieldNumber === 11) {
@@ -112,7 +112,7 @@ export class SteamCmFramer {
       } else if (f.fieldNumber === 12) {
         header.targetJobName = f.asString();
       } else if (f.fieldNumber === 13) {
-        header.eresult = f.asNumber();
+        header.eresult = f.asInt32();
       }
     }
     return header;
@@ -236,6 +236,7 @@ export class SteamCmFramer {
       w.writeMessage(2, appMsg); // repeated AppInfo apps = 2
     }
     w.writeBool(3, false); // meta_data_only = false
+    w.writeBool(6, true);  // single_response = true (prevent split multi-packet PICS responses)
     return w.finish();
   }
 
@@ -339,7 +340,7 @@ export class SteamCmFramer {
     const depotIdField = ProtobufReader.findFirst(fields, 2);
     const keyField = ProtobufReader.findFirst(fields, 3);
     return {
-      eresult: eresultField !== null ? eresultField.asNumber() : 2,
+      eresult: eresultField !== null ? eresultField.asInt32() : 2,
       depotId: depotIdField !== null ? depotIdField.asNumber() : 0,
       depotKey: keyField !== null ? keyField.asBytes() : new Uint8Array(0)
     };

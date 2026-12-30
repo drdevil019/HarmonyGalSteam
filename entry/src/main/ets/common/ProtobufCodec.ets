@@ -160,6 +160,14 @@ export class ProtobufField {
     return Number(this.varintValue);
   }
 
+  // Exact signed 32-bit int decode (prevents float64 precision loss on negative 10-byte protobuf int32 varints like client_sessionid)
+  asInt32(): number {
+    if (this.wireType === 5) {
+      return this.fixed32Value | 0;
+    }
+    return Number(BigInt.asIntN(32, this.varintValue));
+  }
+
   asFloat(): number {
     if (this.wireType === 5) {
       const buf = new ArrayBuffer(4);

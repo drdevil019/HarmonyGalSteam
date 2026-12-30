@@ -220,15 +220,43 @@ export class SteamDepotDownloader {
     }
   }
 
-  // Extract downloadable depots from PICSProductInfo VDF (supports branch selection & shared depotfromapp)
+  private resolveAppInfoRoot(root: VdfNode, appId: number): VdfNode {
+    // Live Steam PICSProductInfo VDF wraps everything under top-level `"appinfo" { ... }`
+    const appInfoNode = root.getChild('appinfo');
+    if (appInfoNode !== null && appInfoNode.isObject()) {
+      return appInfoNode;
+    }
+    const byId = root.getChild(String(appId));
+    if (byId !== null && byId.isObject()) {
+      return byId;
+    }
+    // Generic single top-level wrapper fallback
+    const topChildren = root.childList();
+    if (topChildren.length === 1 && topChildren[0].isObject() && topChildren[0].getChild('depots') !== null) {
+      return topChildren[0];
+    }
+    return root;
+  }
+
+  // Extract downloadable depots from PICSProductInfo VDF (supports `"appinfo"` wrapper, branch selection, DLC & depotfromapp)
   extractDepotsFromAppInfo(appId: number, vdfText: string, branch: string = 'public'): SteamDepotInfo[] {
     const root = VdfParser.parseText(vdfText);
-    let depotsNode: VdfNode | null = root.getPath(['depots']);
+    const appRoot = this.resolveAppInfoRoot(root, appId);
+    let depotsNode: VdfNode | null = appRoot.getChild('depots');
+    if (depotsNode === null) {
+      depotsNode = root.getPath(['appinfo', 'depots']);
+    }
     if (depotsNode === null) {
       depotsNode = root.getPath([String(appId), 'depots']);
     }
     const result: SteamDepotInfo[] = [];
     if (depotsNode === null) {
+      const topKeys: string[] = [];
+      const tc = root.childList();
+      for (let k = 0; k < tc.length; k++) {
+        topKeys.push(tc[k].key);
+      }
+      Logger.warn('SteamDepot', `AppID ${appId} VDF has no depots node (len=${vdfText.length}, topKeys=${topKeys.join(',')})`);
       return result;
     }
     const children = depotsNode.childList();
@@ -252,6 +280,7 @@ export class SteamDepotDownloader {
         }
       }
       const depotFromApp = parseInt(child.getString('depotfromapp', '0'), 10);
+      const dlcAppId = parseInt(child.getString('dlcappid', '0'), 10);
       if (gid.length === 0) {
         continue;
       }
@@ -260,23 +289,41 @@ export class SteamDepotDownloader {
       const lang = configNode !== null ? configNode.getString('language', '') : '';
       const maxSize = parseInt(child.getString('maxsize', '0'), 10);
       const estSize = sizeFromManifest > 0 ? sizeFromManifest : (isNaN(maxSize) ? 0 : maxSize);
+      const defaultName = !isNaN(dlcAppId) && dlcAppId > 0
+        ? `Depot ${depotId} (DLC ${dlcAppId})`
+        : `Depot ${depotId}`;
 
       result.push({
         depotId: depotId,
-        name: child.getString('name', `Depot ${depotId}`),
+        name: child.getString('name', defaultName),
         osList: osList,
         manifestGid: gid,
         maxSizeBytes: estSize,
         language: lang,
-        sharedFromAppId: !isNaN(depotFromApp) && depotFromApp > 0 ? depotFromApp : undefined
+        sharedFromAppId: !isNaN(depotFromApp) && depotFromApp > 0 ? depotFromApp : undefined,
+        dlcAppId: !isNaN(dlcAppId) && dlcAppId > 0 ? dlcAppId : undefined
       });
     }
+    // Always prioritize base game depots before optional DLC depots
+    result.sort((a: SteamDepotInfo, b: SteamDepotInfo) => {
+      const aDlc = a.dlcAppId !== undefined ? 1 : 0;
+      const bDlc = b.dlcAppId !== undefined ? 1 : 0;
+      if (aDlc !== bDlc) {
+        return aDlc - bDlc;
+      }
+      return b.maxSizeBytes - a.maxSizeBytes;
+    });
+    Logger.info('SteamDepot', `Extracted ${result.length} depot(s) from PICS for AppID ${appId} (branch=${branch})`);
     return result;
   }
 
   extractBranchesFromAppInfo(appId: number, vdfText: string): string[] {
     const root = VdfParser.parseText(vdfText);
-    let branchesNode: VdfNode | null = root.getPath(['depots', 'branches']);
+    const appRoot = this.resolveAppInfoRoot(root, appId);
+    let branchesNode: VdfNode | null = appRoot.getPath(['depots', 'branches']);
+    if (branchesNode === null) {
+      branchesNode = root.getPath(['appinfo', 'depots', 'branches']);
+    }
     if (branchesNode === null) {
       branchesNode = root.getPath([String(appId), 'depots', 'branches']);
     }
@@ -499,7 +546,13 @@ export class SteamDepotDownloader {
         task.manifestGid = depot.manifestGid;
         onProgress(task);
 
-        const keyResp = await cm.requestDepotDecryptionKey(depot.depotId, appId);
+        let keyResp = await cm.requestDepotDecryptionKey(depot.depotId, appId);
+        if ((keyResp.eresult !== 1 || keyResp.depotKey.length !== 32) && depot.dlcAppId !== undefined) {
+          keyResp = await cm.requestDepotDecryptionKey(depot.depotId, depot.dlcAppId);
+        }
+        if ((keyResp.eresult !== 1 || keyResp.depotKey.length !== 32) && depot.sharedFromAppId !== undefined) {
+          keyResp = await cm.requestDepotDecryptionKey(depot.depotId, depot.sharedFromAppId);
+        }
         if (keyResp.eresult !== 1 || keyResp.depotKey.length !== 32) {
           Logger.warn('SteamDepot', `Skip depot ${depot.depotId}: no decryption key (EResult=${keyResp.eresult})`);
           continue;

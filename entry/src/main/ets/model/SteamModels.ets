@@ -63,6 +63,7 @@ export interface SteamDepotInfo {
   maxSizeBytes: number;
   language: string;
   sharedFromAppId?: number;
+  dlcAppId?: number;
 }
 
 export interface SteamAppDepotPreview {

@@ -187,6 +187,50 @@ await test('SteamCmFramer encodes/decodes PROTO_MASK (0x80000000) packets & PICS
   assert.equal(decoded.header.clientSessionId, 9001);
   assert.equal(decoded.header.jobIdSource, 77n);
 
+  // Regression: negative 32-bit signed client_sessionid (10-byte two's-complement varint from live Valve CM)
+  const negPacket = SteamCmFramer.encodeProtoPacket(
+    SteamEMsg.CLIENT_LOGON_RESPONSE,
+    {
+      steamId: 76561198000000042n,
+      clientSessionId: -1652245957,
+      jobIdSource: 0n,
+      jobIdTarget: 77n,
+      targetJobName: '',
+      eresult: 1
+    },
+    new Uint8Array(0)
+  );
+  const negDecoded = SteamCmFramer.decodeProtoPacket(negPacket);
+  assert.equal(negDecoded.header.clientSessionId, -1652245957);
+
+  // Regression: real Valve PICS `"appinfo" { ... }` VDF wrapper for Senren*Banka (1144400)
+  const realSenrenVdf = `"appinfo"
+{
+  "appid" "1144400"
+  "depots"
+  {
+    "1144401"
+    {
+      "config" { "oslist" "windows" "language" "" }
+      "manifests" { "public" { "gid" "2666301483748955992" "size" "8096774602" "download" "7093029936" } }
+    }
+    "branches" { "public" { "buildid" "9212004" } }
+  }
+  "ufs"
+  {
+    "savefiles"
+    {
+      "0" { "root" "gameinstall" "path" "savedata" "pattern" "*" "recursive" "1" }
+    }
+  }
+}`;
+  const senrenRules = SteamCloudPlanner.extractUfsRulesFromVdf(1144400, realSenrenVdf);
+  assert.equal(senrenRules.length, 1);
+  assert.equal(senrenRules[0].root, 'gameinstall');
+  assert.equal(senrenRules[0].path, 'savedata');
+  const senrenTree = VdfParser.parseText(realSenrenVdf);
+  assert.equal(senrenTree.getPath(['appinfo', 'depots', '1144401', 'manifests', 'public', 'gid'])?.stringValue, '2666301483748955992');
+
   // Verify CMsgClientGetDepotDecryptionKeyResponse parsing
   const keyBytes = new Uint8Array(32).fill(0xAB);
   const keyRespBody = new ProtobufWriter()
