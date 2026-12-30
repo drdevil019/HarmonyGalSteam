@@ -1,0 +1,26 @@
+# HarmonyOS DevEco Studio & Hvigor build outputs
+.hvigor/
+.idea/
+build/
+entry/build/
+entry/.cxx/
+oh_modules/
+entry/oh_modules/
+local.properties
+*.hap
+*.app
+*.hsp
+*.har
+
+# Signing keys (NEVER commit private signing certificates)
+*.p12
+*.p7b
+*.cer
+*.csr
+
+# Packaging & local runtime artifacts
+dist/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

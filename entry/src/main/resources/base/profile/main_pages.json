@@ -1,0 +1,10 @@
+{
+  "src": [
+    "pages/Index",
+    "pages/LoginPage",
+    "pages/GameDetailPage",
+    "pages/VnPlayerPage",
+    "pages/WebPlayerPage",
+    "pages/CloudSyncPage"
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "name": "libgalengine.so",
+  "types": "./index.d.ts",
+  "version": "1.0.0",
+  "description": "HarmonyGalSteam C++17 NAPI Native Core (Steam AES-256/Zlib, XP3/RPA/NSA Archive Engine, GLES3 VN Renderer, OHAudio)"
+}

@@ -1,0 +1,312 @@
+#include "archive_formats.h"
+#include "steam_crypto.h"
+#include "vn_renderer.h"
+
+#include <ace/xcomponent/native_interface_xcomponent.h>
+#include <cstring>
+#include <hilog/log.h>
+#include <napi/native_api.h>
+#include <string>
+#include <vector>
+
+#undef LOG_DOMAIN
+#undef LOG_TAG
+#define LOG_DOMAIN 0x4741
+#define LOG_TAG "GalEngineNAPI"
+
+namespace {
+
+std::string GetStringArg(napi_env env, napi_value val) {
+    size_t len = 0;
+    napi_get_value_string_utf8(env, val, nullptr, 0, &len);
+    std::string out(len, '\0');
+    if (len > 0) {
+        napi_get_value_string_utf8(env, val, out.data(), len + 1, &len);
+    }
+    return out;
+}
+
+napi_value CreateArrayBuffer(napi_env env, const std::vector<uint8_t>& vec) {
+    void* bufData = nullptr;
+    napi_value arrayBuffer = nullptr;
+    napi_create_arraybuffer(env, vec.size(), &bufData, &arrayBuffer);
+    if (!vec.empty() && bufData != nullptr) {
+        std::memcpy(bufData, vec.data(), vec.size());
+    }
+    return arrayBuffer;
+}
+
+napi_value GetEngineVersion(napi_env env, napi_callback_info) {
+    napi_value res = nullptr;
+    const char* ver = "HarmonyGalEngine 1.0.0 (C++17 NAPI / GLES3 / OHAudio / XP3+RPA+NSA / SteamCrypto)";
+    napi_create_string_utf8(env, ver, NAPI_AUTO_LENGTH, &res);
+    return res;
+}
+
+napi_value InspectArchive(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string path = argc >= 1 ? GetStringArg(env, args[0]) : "";
+    auto idx = harmonygal::ArchiveReader::ReadIndex(path);
+    std::string json = harmonygal::ArchiveReader::IndexToJson(idx);
+    napi_value res = nullptr;
+    napi_create_string_utf8(env, json.c_str(), json.size(), &res);
+    return res;
+}
+
+napi_value ExtractArchiveEntry(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc < 2) return CreateArrayBuffer(env, {});
+    std::string archivePath = GetStringArg(env, args[0]);
+    std::string entryName = GetStringArg(env, args[1]);
+    auto bytes = harmonygal::ArchiveReader::ExtractEntry(archivePath, entryName);
+    return CreateArrayBuffer(env, bytes);
+}
+
+napi_value ExtractArchiveAll(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int count = 0;
+    if (argc >= 2) {
+        count = harmonygal::ArchiveReader::ExtractAll(GetStringArg(env, args[0]), GetStringArg(env, args[1]));
+    }
+    napi_value res = nullptr;
+    napi_create_int32(env, count, &res);
+    return res;
+}
+
+napi_value DecompressZlib(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc < 1) return CreateArrayBuffer(env, {});
+    void* data = nullptr;
+    size_t len = 0;
+    napi_get_arraybuffer_info(env, args[0], &data, &len);
+    auto out = harmonygal::SteamCrypto::DecompressZlibOrGzip(static_cast<const uint8_t*>(data), len);
+    return CreateArrayBuffer(env, out);
+}
+
+napi_value UnpackSteamManifestContainer(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc < 1) return CreateArrayBuffer(env, {});
+    void* data = nullptr;
+    size_t len = 0;
+    napi_get_arraybuffer_info(env, args[0], &data, &len);
+    auto out = harmonygal::SteamCrypto::UnpackSteamManifestZip(static_cast<const uint8_t*>(data), len);
+    return CreateArrayBuffer(env, out);
+}
+
+napi_value DecryptSteamChunk(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc < 2) return CreateArrayBuffer(env, {});
+    void *encData = nullptr, *keyData = nullptr;
+    size_t encLen = 0, keyLen = 0;
+    napi_get_arraybuffer_info(env, args[0], &encData, &encLen);
+    napi_get_arraybuffer_info(env, args[1], &keyData, &keyLen);
+    auto out = harmonygal::SteamCrypto::DecryptSteamSymmetric(
+        static_cast<const uint8_t*>(encData), encLen,
+        static_cast<const uint8_t*>(keyData), keyLen
+    );
+    return CreateArrayBuffer(env, out);
+}
+
+napi_value DecryptAndDecompressSteamChunk(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc < 3) return CreateArrayBuffer(env, {});
+    void *encData = nullptr, *keyData = nullptr;
+    size_t encLen = 0, keyLen = 0;
+    uint32_t expectedSize = 0;
+    napi_get_arraybuffer_info(env, args[0], &encData, &encLen);
+    napi_get_arraybuffer_info(env, args[1], &keyData, &keyLen);
+    napi_get_value_uint32(env, args[2], &expectedSize);
+    auto out = harmonygal::SteamCrypto::DecryptAndDecompressChunk(
+        static_cast<const uint8_t*>(encData), encLen,
+        static_cast<const uint8_t*>(keyData), keyLen,
+        expectedSize
+    );
+    return CreateArrayBuffer(env, out);
+}
+
+napi_value ComputeSha1Hex(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string hex;
+    if (argc >= 1) {
+        void* data = nullptr;
+        size_t len = 0;
+        napi_get_arraybuffer_info(env, args[0], &data, &len);
+        hex = harmonygal::SteamCrypto::Sha1Hex(static_cast<const uint8_t*>(data), len);
+    }
+    napi_value res = nullptr;
+    napi_create_string_utf8(env, hex.c_str(), hex.size(), &res);
+    return res;
+}
+
+napi_value SetVnSceneVisual(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value args[4];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc >= 4) {
+        harmonygal::VnRenderer::Instance().SetVisualState(
+            GetStringArg(env, args[0]),
+            GetStringArg(env, args[1]),
+            GetStringArg(env, args[2]),
+            GetStringArg(env, args[3])
+        );
+    }
+    return nullptr;
+}
+
+napi_value TriggerVnTouch(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc >= 3) {
+        double x = 0.5, y = 0.5;
+        int32_t action = 0;
+        napi_get_value_double(env, args[0], &x);
+        napi_get_value_double(env, args[1], &y);
+        napi_get_value_int32(env, args[2], &action);
+        harmonygal::VnRenderer::Instance().OnTouch(static_cast<float>(x), static_cast<float>(y), action);
+    }
+    return nullptr;
+}
+
+napi_value PlayNativeAudio(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value args[4];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    bool ok = false;
+    if (argc >= 4) {
+        bool loop = false;
+        double vol = 1.0;
+        napi_get_value_bool(env, args[2], &loop);
+        napi_get_value_double(env, args[3], &vol);
+        ok = harmonygal::VnRenderer::Instance().PlayAudioChannel(
+            GetStringArg(env, args[0]),
+            GetStringArg(env, args[1]),
+            loop,
+            static_cast<float>(vol)
+        );
+    }
+    napi_value res = nullptr;
+    napi_get_boolean(env, ok, &res);
+    return res;
+}
+
+napi_value StopNativeAudio(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc >= 1) {
+        harmonygal::VnRenderer::Instance().StopAudioChannel(GetStringArg(env, args[0]));
+    }
+    return nullptr;
+}
+
+napi_value LoadExternalEnginePlugin(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    bool ok = false;
+    if (argc >= 2) {
+        ok = harmonygal::VnRenderer::Instance().LoadExternalSoPlugin(
+            GetStringArg(env, args[0]),
+            GetStringArg(env, args[1])
+        );
+    }
+    napi_value res = nullptr;
+    napi_get_boolean(env, ok, &res);
+    return res;
+}
+
+// OH_NativeXComponent lifecycle callbacks
+void OnSurfaceCreatedCB(OH_NativeXComponent* component, void* window) {
+    uint64_t width = 1280, height = 720;
+    OH_NativeXComponent_GetXComponentSize(component, window, &width, &height);
+    harmonygal::VnRenderer::Instance().AttachSurface(component, window, width, height);
+}
+
+void OnSurfaceChangedCB(OH_NativeXComponent* component, void* window) {
+    uint64_t width = 1280, height = 720;
+    OH_NativeXComponent_GetXComponentSize(component, window, &width, &height);
+    harmonygal::VnRenderer::Instance().ResizeSurface(width, height);
+}
+
+void OnSurfaceDestroyedCB(OH_NativeXComponent*, void*) {
+    harmonygal::VnRenderer::Instance().DetachSurface();
+}
+
+void DispatchTouchEventCB(OH_NativeXComponent*, void*) {
+    // Touch coordinates are forwarded via NAPI TriggerVnTouch for unified ArkUI + GLES3 gesture handling
+}
+
+static OH_NativeXComponent_Callback gXComponentCallback = {
+    .OnSurfaceCreated = OnSurfaceCreatedCB,
+    .OnSurfaceChanged = OnSurfaceChangedCB,
+    .OnSurfaceDestroyed = OnSurfaceDestroyedCB,
+    .DispatchTouchEvent = DispatchTouchEventCB
+};
+
+} // namespace
+
+EXTERN_C_START
+static napi_value Init(napi_env env, napi_value exports) {
+    napi_property_descriptor desc[] = {
+        { "getEngineVersion", nullptr, GetEngineVersion, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "inspectArchive", nullptr, InspectArchive, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "extractArchiveEntry", nullptr, ExtractArchiveEntry, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "extractArchiveAll", nullptr, ExtractArchiveAll, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "decompressZlib", nullptr, DecompressZlib, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "unpackSteamManifestContainer", nullptr, UnpackSteamManifestContainer, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "decryptSteamChunk", nullptr, DecryptSteamChunk, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "decryptAndDecompressSteamChunk", nullptr, DecryptAndDecompressSteamChunk, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "computeSha1Hex", nullptr, ComputeSha1Hex, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "setVnSceneVisual", nullptr, SetVnSceneVisual, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "triggerVnTouch", nullptr, TriggerVnTouch, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "playNativeAudio", nullptr, PlayNativeAudio, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "stopNativeAudio", nullptr, StopNativeAudio, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "loadExternalEnginePlugin", nullptr, LoadExternalEnginePlugin, nullptr, nullptr, nullptr, napi_default, nullptr }
+    };
+    napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
+
+    // Register OH_NativeXComponent callbacks when loaded via XComponent({ libraryname: 'galengine' })
+    napi_value exportInstance = nullptr;
+    if (napi_get_named_property(env, exports, OH_NATIVE_XCOMPONENT_OBJ, &exportInstance) == napi_ok &&
+        exportInstance != nullptr) {
+        OH_NativeXComponent* nativeXComponent = nullptr;
+        if (napi_unwrap(env, exportInstance, reinterpret_cast<void**>(&nativeXComponent)) == napi_ok &&
+            nativeXComponent != nullptr) {
+            OH_NativeXComponent_RegisterCallback(nativeXComponent, &gXComponentCallback);
+            OH_LOG_INFO(LOG_APP, "Registered OH_NativeXComponent callbacks on libgalengine.so");
+        }
+    }
+    return exports;
+}
+EXTERN_C_END
+
+static napi_module galEngineModule = {
+    .nm_version = 1,
+    .nm_flags = 0,
+    .nm_filename = nullptr,
+    .nm_register_func = Init,
+    .nm_modname = "galengine",
+    .nm_priv = nullptr,
+    .reserved = { 0 }
+};
+
+extern "C" __attribute__((constructor)) void RegisterGalEngineModule(void) {
+    napi_module_register(&galEngineModule);
+}

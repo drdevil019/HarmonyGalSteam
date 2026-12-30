@@ -1,0 +1,306 @@
+// Steam Account Data, Game Library, Galgame Filter & Achievements Sync Service
+
+import { http } from '@kit.NetworkKit';
+import { KNOWN_STEAM_GALGAMES, KnownGalgameEntry, SteamEndpoints, VN_GENRE_KEYWORDS } from '../common/Constants';
+import { FileUtils } from '../common/FileUtils';
+import { Logger } from '../common/Logger';
+import { SteamAchievement, SteamGame, SteamSession } from '../model/SteamModels';
+import { SteamCloudPlanner } from './SteamCloudPlanner';
+
+interface OwnedGamesApiGame {
+  appid: number;
+  name?: string;
+  playtime_forever?: number;
+  rtime_last_played?: number;
+  img_icon_url?: string;
+}
+
+interface OwnedGamesApiResponse {
+  response?: {
+    game_count?: number;
+    games?: OwnedGamesApiGame[];
+  };
+}
+
+interface PlayerSummaryItem {
+  steamid: string;
+  personaname: string;
+  avatarfull: string;
+}
+
+interface PlayerSummaryApiResponse {
+  response?: {
+    players?: PlayerSummaryItem[];
+  };
+}
+
+interface AchievementApiItem {
+  apiname: string;
+  achieved: number;
+  unlocktime: number;
+  name?: string;
+  description?: string;
+}
+
+interface AchievementsApiResponse {
+  playerstats?: {
+    success?: boolean;
+    achievements?: AchievementApiItem[];
+  };
+}
+
+export class SteamLibraryService {
+  private static instance: SteamLibraryService | null = null;
+  private sandboxFilesDir: string = '';
+
+  static getInstance(): SteamLibraryService {
+    if (SteamLibraryService.instance === null) {
+      SteamLibraryService.instance = new SteamLibraryService();
+    }
+    return SteamLibraryService.instance;
+  }
+
+  setSandboxDir(filesDir: string): void {
+    this.sandboxFilesDir = filesDir;
+  }
+
+  private findKnownGalgame(appId: number): KnownGalgameEntry | null {
+    for (let i = 0; i < KNOWN_STEAM_GALGAMES.length; i++) {
+      if (KNOWN_STEAM_GALGAMES[i].appId === appId) {
+        return KNOWN_STEAM_GALGAMES[i];
+      }
+    }
+    return null;
+  }
+
+  private guessIsVisualNovel(name: string, known: KnownGalgameEntry | null): boolean {
+    if (known !== null) {
+      return true;
+    }
+    const lower = name.toLowerCase();
+    for (let i = 0; i < VN_GENRE_KEYWORDS.length; i++) {
+      if (lower.includes(VN_GENRE_KEYWORDS[i])) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private inspectLocalInstall(appId: number): [boolean, string, number] {
+    if (this.sandboxFilesDir.length === 0) {
+      return [false, '', 0];
+    }
+    const gameDir = `${this.sandboxFilesDir}/games/${appId}`;
+    if (!FileUtils.exists(gameDir)) {
+      return [false, '', 0];
+    }
+    const files = FileUtils.listFilesRecursive(gameDir);
+    if (files.length === 0) {
+      return [false, '', 0];
+    }
+    let totalSize = 0;
+    for (let i = 0; i < files.length; i++) {
+      totalSize += files[i].size;
+    }
+    return [true, gameDir, totalSize];
+  }
+
+  // Build built-in playable demo library + curated Steam Galgames for Demo Mode
+  buildDemoLibrary(): SteamGame[] {
+    const games: SteamGame[] = [];
+    for (let i = 0; i < KNOWN_STEAM_GALGAMES.length; i++) {
+      const k = KNOWN_STEAM_GALGAMES[i];
+      const isBuiltIn = k.appId === 9999001 || k.appId === 9999002;
+      const localCheck = this.inspectLocalInstall(k.appId);
+      games.push({
+        appId: k.appId,
+        name: k.title,
+        zhName: k.zhTitle,
+        developer: k.developer,
+        playtimeMinutes: isBuiltIn ? 42 : (i * 135 + 60),
+        lastPlayedTimestamp: Math.floor(Date.now() / 1000) - i * 86400,
+        headerImageUrl: isBuiltIn
+          ? ''
+          : `https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${k.appId}/header.jpg`,
+        isVisualNovel: true,
+        engineType: k.engineHint,
+        installedOnPhone: isBuiltIn || localCheck[0],
+        installPath: isBuiltIn ? `rawfile://sample_vn/${k.appId}` : localCheck[1],
+        installedSizeBytes: isBuiltIn ? 2457600 : localCheck[2],
+        cloudEnabled: k.cloudSupported,
+        cloudSyncStatus: isBuiltIn ? 'synced' : 'pending_download',
+        lastCloudSyncAt: Date.now() - 3600000,
+        ufsRules: SteamCloudPlanner.extractUfsRulesFromVdf(k.appId, '')
+      });
+    }
+    return games;
+  }
+
+  async syncProfile(session: SteamSession): Promise<SteamSession> {
+    if (session.isDemoMode || session.webApiKey.length === 0) {
+      return session;
+    }
+    const req = http.createHttp();
+    try {
+      const url = `${SteamEndpoints.USER_SUMMARIES}?key=${encodeURIComponent(session.webApiKey)}&steamids=${session.steamId64}`;
+      const resp = await req.request(url, {
+        method: http.RequestMethod.GET,
+        expectDataType: http.HttpDataType.STRING,
+        connectTimeout: 10000,
+        readTimeout: 15000
+      });
+      const parsed: PlayerSummaryApiResponse = JSON.parse(resp.result as string) as PlayerSummaryApiResponse;
+      const players = parsed.response?.players ?? [];
+      if (players.length > 0) {
+        session.personaName = players[0].personaname;
+        session.avatarUrl = players[0].avatarfull;
+      }
+    } catch (err) {
+      Logger.warn('SteamLibrary', `Profile summary fetch skipped: ${String(err)}`);
+    } finally {
+      req.destroy();
+    }
+    return session;
+  }
+
+  async fetchOwnedGames(session: SteamSession): Promise<SteamGame[]> {
+    if (session.isDemoMode) {
+      return this.buildDemoLibrary();
+    }
+
+    const req = http.createHttp();
+    try {
+      const authParam = session.webApiKey.length > 0
+        ? `key=${encodeURIComponent(session.webApiKey)}`
+        : `access_token=${encodeURIComponent(session.accessToken)}`;
+      const url =
+        `${SteamEndpoints.PLAYER_OWNED_GAMES}?${authParam}` +
+        `&steamid=${session.steamId64}&include_appinfo=1&include_played_free_games=1&format=json`;
+
+      const resp = await req.request(url, {
+        method: http.RequestMethod.GET,
+        expectDataType: http.HttpDataType.STRING,
+        connectTimeout: 15000,
+        readTimeout: 20000
+      });
+      if (resp.responseCode !== 200) {
+        throw new Error(`GetOwnedGames HTTP ${resp.responseCode}`);
+      }
+
+      const parsed: OwnedGamesApiResponse = JSON.parse(resp.result as string) as OwnedGamesApiResponse;
+      const apiGames = parsed.response?.games ?? [];
+      const games: SteamGame[] = [];
+
+      // Always prepend the 2 built-in playable test titles so user can verify engine playback anytime
+      const builtInDemo = this.buildDemoLibrary().filter(
+        (g: SteamGame) => g.appId === 9999001 || g.appId === 9999002
+      );
+      for (let i = 0; i < builtInDemo.length; i++) {
+        games.push(builtInDemo[i]);
+      }
+
+      for (let i = 0; i < apiGames.length; i++) {
+        const g = apiGames[i];
+        const known = this.findKnownGalgame(g.appid);
+        const localCheck = this.inspectLocalInstall(g.appid);
+        const rawName = g.name !== undefined ? g.name : `Steam App ${g.appid}`;
+
+        games.push({
+          appId: g.appid,
+          name: rawName,
+          zhName: known !== null ? known.zhTitle : rawName,
+          developer: known !== null ? known.developer : 'Steam Store',
+          playtimeMinutes: g.playtime_forever ?? 0,
+          lastPlayedTimestamp: g.rtime_last_played ?? 0,
+          headerImageUrl: `https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${g.appid}/header.jpg`,
+          isVisualNovel: this.guessIsVisualNovel(rawName, known),
+          engineType: known !== null ? known.engineHint : 'unknown',
+          installedOnPhone: localCheck[0],
+          installPath: localCheck[1],
+          installedSizeBytes: localCheck[2],
+          cloudEnabled: known !== null ? known.cloudSupported : true,
+          cloudSyncStatus: localCheck[0] ? 'synced' : 'unknown',
+          lastCloudSyncAt: 0,
+          ufsRules: SteamCloudPlanner.extractUfsRulesFromVdf(g.appid, '')
+        });
+      }
+
+      // Sort: Visual Novels & Installed games first, then by playtime descending
+      games.sort((a: SteamGame, b: SteamGame) => {
+        if (a.installedOnPhone !== b.installedOnPhone) {
+          return a.installedOnPhone ? -1 : 1;
+        }
+        if (a.isVisualNovel !== b.isVisualNovel) {
+          return a.isVisualNovel ? -1 : 1;
+        }
+        return b.playtimeMinutes - a.playtimeMinutes;
+      });
+
+      Logger.info('SteamLibrary', `Loaded ${games.length} games from Steam account ${session.accountName}`);
+      return games;
+    } finally {
+      req.destroy();
+    }
+  }
+
+  async fetchAchievements(session: SteamSession, appId: number): Promise<SteamAchievement[]> {
+    if (session.isDemoMode || appId >= 9999000) {
+      return [
+        {
+          apiName: 'ACH_FIRST_LAUNCH',
+          displayName: '初次邂逅 · 鸿蒙启程',
+          description: '在纯血鸿蒙手机上首次启动视觉小说引擎',
+          achieved: true,
+          unlockTime: Math.floor(Date.now() / 1000) - 600
+        },
+        {
+          apiName: 'ACH_CLOUD_SYNC',
+          displayName: '云端羁绊 · 无缝接力',
+          description: '成功完成一次 Steam Cloud 双向存档同步',
+          achieved: false,
+          unlockTime: 0
+        },
+        {
+          apiName: 'ACH_TRUE_END',
+          displayName: '樱色电波 · True End',
+          description: '在内置测试篇中抵达最终结局',
+          achieved: false,
+          unlockTime: 0
+        }
+      ];
+    }
+
+    const req = http.createHttp();
+    try {
+      const authParam = session.webApiKey.length > 0
+        ? `key=${encodeURIComponent(session.webApiKey)}`
+        : `access_token=${encodeURIComponent(session.accessToken)}`;
+      const url = `${SteamEndpoints.USER_ACHIEVEMENTS}?${authParam}&steamid=${session.steamId64}&appid=${appId}&l=schinese`;
+      const resp = await req.request(url, {
+        method: http.RequestMethod.GET,
+        expectDataType: http.HttpDataType.STRING,
+        connectTimeout: 10000,
+        readTimeout: 15000
+      });
+      const parsed: AchievementsApiResponse = JSON.parse(resp.result as string) as AchievementsApiResponse;
+      const rawList = parsed.playerstats?.achievements ?? [];
+      const list: SteamAchievement[] = [];
+      for (let i = 0; i < rawList.length; i++) {
+        const item = rawList[i];
+        list.push({
+          apiName: item.apiname,
+          displayName: item.name ?? item.apiname,
+          description: item.description ?? '',
+          achieved: item.achieved === 1,
+          unlockTime: item.unlocktime
+        });
+      }
+      return list;
+    } catch (err) {
+      Logger.warn('SteamLibrary', `Achievements unavailable for ${appId}: ${String(err)}`);
+      return [];
+    } finally {
+      req.destroy();
+    }
+  }
+}

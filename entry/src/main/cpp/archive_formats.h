@@ -1,0 +1,43 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace harmonygal {
+
+enum class ArchiveFormat {
+    UNKNOWN,
+    KIRIKIRI_XP3,
+    RENPY_RPA,
+    ONSCRIPTER_NSA
+};
+
+struct ArchiveEntry {
+    std::string path;
+    uint64_t offset = 0;
+    uint64_t packedSize = 0;
+    uint64_t originalSize = 0;
+    uint32_t flags = 0;
+    uint32_t adler32 = 0;
+    bool compressed = false;
+    std::string prefixBytes; // Used by Ren'Py RPA v3 inline prefix
+};
+
+struct ArchiveIndex {
+    ArchiveFormat format = ArchiveFormat::UNKNOWN;
+    std::string archivePath;
+    std::vector<ArchiveEntry> entries;
+    std::string error;
+};
+
+class ArchiveReader {
+public:
+    static ArchiveFormat DetectFormat(const std::string& filePath);
+    static ArchiveIndex ReadIndex(const std::string& filePath);
+    static std::vector<uint8_t> ExtractEntry(const std::string& filePath, const std::string& entryPath);
+    static int ExtractAll(const std::string& filePath, const std::string& outputDir);
+    static std::string IndexToJson(const ArchiveIndex& idx);
+};
+
+} // namespace harmonygal

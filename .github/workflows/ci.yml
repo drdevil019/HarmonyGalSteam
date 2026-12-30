@@ -1,0 +1,42 @@
+name: HarmonyGalSteam CI & Multi-Version Packaging
+
+on:
+  push:
+    branches: [ "main", "harmonyos-6", "harmonyos-7" ]
+  pull_request:
+    branches: [ "main" ]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24+
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run ArkTS Core Protocol & VN Engine Tests
+        run: node tests/run_all_tests.mjs
+
+      - name: Run Binary Archive (XP3 / RPA-3.0 / NSA) & Companion Tests
+        run: python tests/test_archives.py
+
+      - name: Run HarmonyOS 5 / 6 / 7 Project Integrity Audit
+        run: python tests/verify_project_integrity.py
+
+      - name: Pack HarmonyOS 5, 6, and 7 Release Variants
+        run: python scripts/build_harmony_variants.py --pack-all
+
+      - name: Upload Multi-Version ZIP Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: HarmonyGalSteam-HarmonyOS-5-6-7-Packages
+          path: dist/*.zip

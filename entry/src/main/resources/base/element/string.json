@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "HarmonyGalSteam 纯血鸿蒙 Steam Galgame 客户端与云存档同步核心"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "HarmonyGalSteam 主入口"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "HarmonyGal"
+    }
+  ]
+}
