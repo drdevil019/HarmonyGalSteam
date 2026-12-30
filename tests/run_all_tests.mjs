@@ -324,33 +324,41 @@ await test('EngineDetector classifies Kirikiri, RenPy, ONScripter, Tyrano, RPGM,
 });
 
 await test('VnRuntimeVm executes Kirikiri KAG3, RenPy (.rpy), and ONScripter (0.txt) with choices & save/load', () => {
-  // 1. Kirikiri KAG3 with choice, variable, save snapshot & restore
+  // 1. Kirikiri KAG3 with BGM, SE, quake/flash effects, choice, save snapshot & restore
   let unlocked = '';
   const kag = fs.readFileSync(path.join(ROOT, 'entry/src/main/resources/rawfile/sample_vn/9999001/first.ks'), 'utf8');
   const vm = new VnRuntimeVm(9999001, 'first.ks', kag, (id) => { unlocked = id; });
   let s = vm.step();
-  assert.equal(s.speaker, '苍井空音');
-  vm.step(); vm.step(); vm.step();
+  assert.equal(s.speaker, '丛雨');
+  assert.equal(s.bgmAsset, 'bgm_shrine_autumn');
+  s = vm.step();
+  assert.equal(s.seAsset, 'se_chime');
+  s = vm.step();
+  assert.equal(s.pendingEffect, 'quake');
   s = vm.step(); // Choice prompt
-  assert.equal(s.activeChoices.length, 2);
+  assert.equal(s.activeChoices.length, 3);
   const saveSnap = vm.exportSnapshot();
 
   s = vm.selectChoice(1); // Night route
-  assert.equal(s.variables.chosen_route, 'starlight_os');
   assert.equal(s.backgroundAsset, 'bg_starlight_night');
-  vm.step(); vm.step();
-  assert.equal(unlocked, 'ACH_TRUE_END');
+  assert.equal(s.bgmAsset, 'bgm_sakura_evening');
+  vm.step();
+  assert.equal(unlocked, 'ACH_STARLIGHT_VOW');
 
-  // Restore snapshot back to choice and take route 0 instead!
+  // Restore snapshot back to choice and take route 0 (sakura dual-sprite route) instead!
   vm.restoreSnapshot(saveSnap);
   s = vm.selectChoice(0);
-  assert.equal(s.variables.chosen_route, 'cloud_sync');
+  assert.equal(s.backgroundAsset, 'bg_sakura_evening');
+  assert.equal(s.leftSprite, 'chara_murasame');
+  assert.equal(s.rightSprite, 'chara_sora');
 
-  // 2. Ren'Py script
+  // 2. Ren'Py script with define Character + voice
   const rpy = `
+define m = Character("Monika")
 label start:
     scene bg_classroom
     show monika at center
+    voice "audio/m01.ogg"
     m "Hello HarmonyOS NEXT!"
     menu:
         "Go left":
@@ -363,7 +371,8 @@ label left_branch:
   const rpyVm = new VnRuntimeVm(698780, 'script.rpy', rpy);
   let rs = rpyVm.step();
   assert.equal(rs.backgroundAsset, 'bg_classroom');
-  assert.equal(rs.speaker, 'm');
+  assert.equal(rs.speaker, 'Monika');
+  assert.equal(rs.voiceAsset, 'audio/m01.ogg');
   rs = rpyVm.step();
   assert.equal(rs.activeChoices.length, 1);
   rs = rpyVm.selectChoice(0);

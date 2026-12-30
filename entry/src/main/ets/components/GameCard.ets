@@ -49,6 +49,23 @@ export struct GameCard {
     }
   }
 
+  private fallbackCoverArt(): Resource {
+    const title = (this.game.zhName + ' ' + this.game.name).toLowerCase();
+    if (title.includes('千恋') || title.includes('senren') || title.includes('神社')) {
+      return $rawfile('vn_assets/bg_shrine_autumn.png');
+    }
+    if (title.includes('咖啡') || title.includes('cafe') || title.includes('stella') || title.includes('喫茶')) {
+      return $rawfile('vn_assets/bg_cafe_interior.png');
+    }
+    if (title.includes('星') || title.includes('夜') || title.includes('atri') || title.includes('魔女') || title.includes('night')) {
+      return $rawfile('vn_assets/bg_starlight_night.png');
+    }
+    if (title.includes('学') || title.includes('school') || title.includes('clannad') || title.includes('riddle')) {
+      return $rawfile('vn_assets/bg_school_morning.png');
+    }
+    return $rawfile('vn_assets/bg_sakura_evening.png');
+  }
+
   private cloudBadgeText(): string {
     if (this.game.cloudSyncStatus === 'synced') return '☁ 已同步';
     if (this.game.cloudSyncStatus === 'conflict') return '⚠ 存档冲突';
@@ -59,30 +76,20 @@ export struct GameCard {
 
   build() {
     Row({ space: 12 }) {
-      // Cover thumbnail with graceful dark gradient fallback
+      // Cover thumbnail with crisp built-in anime CG fallback when Steam CDN is unreachable
       Stack({ alignContent: Alignment.TopStart }) {
+        Image(this.fallbackCoverArt())
+          .width(116)
+          .height(68)
+          .borderRadius(10)
+          .objectFit(ImageFit.Cover)
+
         if (this.game.headerImageUrl.length > 0) {
           Image(this.game.headerImageUrl)
             .width(116)
             .height(68)
             .borderRadius(10)
             .objectFit(ImageFit.Cover)
-            .backgroundColor('#232842')
-        } else {
-          Column() {
-            Text(this.game.zhName.substring(0, 2))
-              .fontSize(20)
-              .fontWeight(FontWeight.Bold)
-              .fontColor('#FFFFFF')
-          }
-          .width(116)
-          .height(68)
-          .borderRadius(10)
-          .justifyContent(FlexAlign.Center)
-          .linearGradient({
-            angle: 135,
-            colors: [['#7C5CFF', 0.0], ['#FF6B9E', 1.0]]
-          })
         }
 
         Text(this.engineDisplayName())

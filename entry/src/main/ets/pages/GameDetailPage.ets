@@ -1,4 +1,6 @@
 import { promptAction, router } from '@kit.ArkUI';
+import { common } from '@kit.AbilityKit';
+import { fileIo, picker } from '@kit.CoreFileKit';
 import { AppStorageKeys } from '../common/Constants';
 import { FileUtils } from '../common/FileUtils';
 import { Logger } from '../common/Logger';
@@ -193,6 +195,73 @@ struct GameDetailPage {
     } else {
       this.statusNotice = '⚠ 未连接到 PC Companion，请先在「设置」中配置电脑端局域网 IP 并启动 companion/harmony_gal_companion.py。';
       promptAction.showToast({ message: 'PC Companion 连接失败' });
+    }
+  }
+
+  private async importLocalGameFiles(): Promise<void> {
+    if (this.game === null || this.busy) {
+      return;
+    }
+    try {
+      const ctx = getContext(this) as common.UIAbilityContext;
+      const docPicker = new picker.DocumentViewPicker(ctx);
+      const opts = new picker.DocumentSelectOptions();
+      opts.maxSelectNumber = 50;
+      const uris: string[] = await docPicker.select(opts);
+      if (uris.length === 0) {
+        return;
+      }
+      this.busy = true;
+      const targetGame = this.game;
+      const targetDir = targetGame.installPath.length > 0 && !targetGame.installPath.startsWith('rawfile://')
+        ? targetGame.installPath
+        : SteamDepotDownloader.getInstance().getGameDir(targetGame.appId);
+      FileUtils.ensureDir(targetDir);
+
+      let totalCopied = 0;
+      let copiedFiles = 0;
+      const chunkBuf = new ArrayBuffer(1024 * 1024);
+      for (let i = 0; i < uris.length; i++) {
+        const uri = uris[i];
+        const decoded = decodeURIComponent(uri);
+        const slash = decoded.lastIndexOf('/');
+        const baseName = slash >= 0 ? decoded.substring(slash + 1) : `asset_${i}.bin`;
+        const destPath = `${targetDir}/${baseName}`;
+        this.statusNotice = `正在导入本地 PC 游戏文件 (${i + 1}/${uris.length})：${baseName}...`;
+        const srcFile = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
+        const dstFile = fileIo.openSync(
+          destPath,
+          fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC
+        );
+        try {
+          while (true) {
+            const readLen = fileIo.readSync(srcFile.fd, chunkBuf);
+            if (readLen <= 0) {
+              break;
+            }
+            fileIo.writeSync(dstFile.fd, chunkBuf, { length: readLen });
+            totalCopied += readLen;
+          }
+          copiedFiles++;
+        } finally {
+          fileIo.closeSync(srcFile);
+          fileIo.closeSync(dstFile);
+        }
+      }
+
+      targetGame.installedOnPhone = true;
+      targetGame.installPath = targetDir;
+      targetGame.installedSizeBytes = Math.max(targetGame.installedSizeBytes, totalCopied);
+      this.game = targetGame;
+      this.busy = false;
+      this.statusNotice = `✅ 已导入 ${copiedFiles} 个 PC 原版游戏文件（${FileUtils.formatBytes(totalCopied)}），点击「立即游玩」即可用原生内核运行！`;
+      this.syncGameInstalledIntoStore(targetGame);
+      this.analyzeInstalledEngine();
+      promptAction.showToast({ message: `成功导入 ${copiedFiles} 个游戏文件！` });
+    } catch (err) {
+      this.busy = false;
+      this.statusNotice = `⚠ 本地导入未完成：${Logger.formatError(err)}`;
+      promptAction.showToast({ message: '导入取消或权限受限' });
     }
   }
 
@@ -408,6 +477,15 @@ struct GameDetailPage {
                   .fontColor('#E4E8F7')
                   .borderRadius(10)
                   .onClick(() => this.installOfflineDemoPackage())
+
+                Button('📂 导入本地')
+                  .layoutWeight(1)
+                  .height(34)
+                  .fontSize(11)
+                  .backgroundColor('#1E3A3A')
+                  .fontColor('#9EF0D0')
+                  .borderRadius(10)
+                  .onClick(() => this.importLocalGameFiles())
 
                 Button('🖥 Companion')
                   .layoutWeight(1)

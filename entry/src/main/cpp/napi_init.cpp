@@ -244,6 +244,54 @@ napi_value DecodeTlgToBmp(napi_env env, napi_callback_info info) {
     return CreateArrayBuffer(env, out);
 }
 
+napi_value ParsePsbScenario(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string out;
+    if (argc >= 1) {
+        void* data = nullptr;
+        size_t len = 0;
+        napi_get_arraybuffer_info(env, args[0], &data, &len);
+        out = harmonygal::ArchiveReader::ParsePsbScenarioToKag(static_cast<const uint8_t*>(data), len);
+    }
+    napi_value res = nullptr;
+    napi_create_string_utf8(env, out.c_str(), out.size(), &res);
+    return res;
+}
+
+napi_value DecodeNscriptDat(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string out;
+    if (argc >= 1) {
+        void* data = nullptr;
+        size_t len = 0;
+        napi_get_arraybuffer_info(env, args[0], &data, &len);
+        out = harmonygal::ArchiveReader::DecodeNscriptDat(static_cast<const uint8_t*>(data), len);
+    }
+    napi_value res = nullptr;
+    napi_create_string_utf8(env, out.c_str(), out.size(), &res);
+    return res;
+}
+
+napi_value DecodeTextAuto(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string out;
+    if (argc >= 1) {
+        void* data = nullptr;
+        size_t len = 0;
+        napi_get_arraybuffer_info(env, args[0], &data, &len);
+        out = harmonygal::ArchiveReader::DecodeTextAuto(static_cast<const uint8_t*>(data), len);
+    }
+    napi_value res = nullptr;
+    napi_create_string_utf8(env, out.c_str(), out.size(), &res);
+    return res;
+}
+
 // OH_NativeXComponent lifecycle callbacks
 void OnSurfaceCreatedCB(OH_NativeXComponent* component, void* window) {
     uint64_t width = 1280, height = 720;
@@ -291,7 +339,10 @@ static napi_value Init(napi_env env, napi_value exports) {
         { "playNativeAudio", nullptr, PlayNativeAudio, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "stopNativeAudio", nullptr, StopNativeAudio, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "loadExternalEnginePlugin", nullptr, LoadExternalEnginePlugin, nullptr, nullptr, nullptr, napi_default, nullptr },
-        { "decodeTlgToBmp", nullptr, DecodeTlgToBmp, nullptr, nullptr, nullptr, napi_default, nullptr }
+        { "decodeTlgToBmp", nullptr, DecodeTlgToBmp, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "parsePsbScenario", nullptr, ParsePsbScenario, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "decodeNscriptDat", nullptr, DecodeNscriptDat, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "decodeTextAuto", nullptr, DecodeTextAuto, nullptr, nullptr, nullptr, napi_default, nullptr }
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
 

@@ -133,17 +133,17 @@ struct WebPlayerPage {
             .onClick(() => router.back())
         }
 
-        Button(this.toolbarExpanded ? '»' : '⚙')
+        Button(this.toolbarExpanded ? '收起' : '菜单')
           .height(30)
-          .width(34)
-          .fontSize(12)
-          .backgroundColor('#CC181C2B')
+          .fontSize(11)
+          .padding({ left: 10, right: 10 })
+          .backgroundColor('#DD2B3352')
           .fontColor('#FFFFFF')
           .onClick(() => {
             this.toolbarExpanded = !this.toolbarExpanded;
           })
       }
-      .margin({ top: 10, right: 12 })
+      .margin({ top: 12, right: 20 })
     }
     .width('100%')
     .height('100%')

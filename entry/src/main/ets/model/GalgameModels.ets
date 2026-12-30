@@ -33,9 +33,13 @@ export enum VnCommandType {
   STOP_BGM = 'stop_bgm',
   VOICE = 'voice',
   SE = 'se',
+  EFFECT = 'effect',
+  VIDEO = 'video',
   CHOICE = 'choice',
   LABEL = 'label',
   JUMP = 'jump',
+  CALL = 'call',
+  RETURN = 'return',
   SET_VAR = 'set_var',
   IF_JUMP = 'if_jump',
   UNLOCK_ACHIEVEMENT = 'unlock_achievement',
@@ -77,6 +81,10 @@ export interface VnSceneState {
   centerSprite: string;
   rightSprite: string;
   bgmAsset: string;
+  voiceAsset: string;
+  seAsset: string;
+  pendingEffect: string;
+  videoAsset: string;
   speaker: string;
   dialogueText: string;
   activeChoices: VnChoiceOption[];

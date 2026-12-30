@@ -174,11 +174,28 @@ ArchiveIndex ParseXp3(const std::string& filePath) {
                         entry.path = Utf16LeToUtf8(p + 22, nameLen);
                     }
                 } else if (std::memcmp(subTag, "segm", 4) == 0 && subSize >= 28) {
-                    uint32_t segFlags = ReadLE32(p);
-                    entry.compressed = (segFlags & 0x07) != 0;
-                    entry.offset = ReadLE64(p + 4);
-                    entry.originalSize = ReadLE64(p + 12);
-                    entry.packedSize = ReadLE64(p + 20);
+                    size_t segOff = 0;
+                    uint64_t totalOrig = 0;
+                    uint64_t totalPacked = 0;
+                    while (segOff + 28 <= subSize) {
+                        const uint8_t* sp = p + segOff;
+                        Xp3Segment seg;
+                        uint32_t segFlags = ReadLE32(sp);
+                        seg.compressed = (segFlags & 0x07) != 0;
+                        seg.offset = ReadLE64(sp + 4);
+                        seg.originalSize = ReadLE64(sp + 12);
+                        seg.packedSize = ReadLE64(sp + 20);
+                        totalOrig += seg.originalSize;
+                        totalPacked += seg.packedSize;
+                        entry.segments.push_back(seg);
+                        segOff += 28;
+                    }
+                    if (!entry.segments.empty()) {
+                        entry.compressed = entry.segments[0].compressed;
+                        entry.offset = entry.segments[0].offset;
+                        entry.originalSize = totalOrig;
+                        entry.packedSize = totalPacked;
+                    }
                 } else if (std::memcmp(subTag, "adlr", 4) == 0 && subSize >= 4) {
                     entry.adler32 = ReadLE32(p);
                 }
@@ -682,6 +699,26 @@ std::vector<uint8_t> ArchiveReader::ExtractEntry(const std::string& filePath, co
 
     std::ifstream ifs(filePath, std::ios::binary);
     if (!ifs.is_open()) return {};
+
+    if (idx.format == ArchiveFormat::KIRIKIRI_XP3 && !matched->segments.empty()) {
+        std::vector<uint8_t> combined;
+        combined.reserve(static_cast<size_t>(matched->originalSize));
+        for (const auto& seg : matched->segments) {
+            size_t segReadLen = static_cast<size_t>(seg.compressed ? seg.packedSize : seg.originalSize);
+            if (segReadLen == 0) continue;
+            std::vector<uint8_t> segRaw(segReadLen);
+            ifs.seekg(static_cast<std::streamoff>(seg.offset));
+            ifs.read(reinterpret_cast<char*>(segRaw.data()), static_cast<std::streamsize>(segReadLen));
+            if (seg.compressed) {
+                auto dec = SteamCrypto::DecompressZlibOrGzip(segRaw.data(), segRaw.size());
+                combined.insert(combined.end(), dec.begin(), dec.end());
+            } else {
+                combined.insert(combined.end(), segRaw.begin(), segRaw.end());
+            }
+        }
+        return combined;
+    }
+
     ifs.seekg(static_cast<std::streamoff>(matched->offset));
 
     size_t readLen = static_cast<size_t>(matched->compressed ? matched->packedSize : matched->originalSize);
@@ -745,7 +782,7 @@ std::string ArchiveReader::IndexToJson(const ArchiveIndex& idx) {
     oss << "{\"format\":\"" << fmtName
         << "\",\"entryCount\":" << idx.entries.size()
         << ",\"error\":\"" << EscapeJson(idx.error) << "\",\"entries\":[";
-    size_t cap = std::min<size_t>(idx.entries.size(), 500);
+    size_t cap = std::min<size_t>(idx.entries.size(), 25000);
     for (size_t i = 0; i < cap; ++i) {
         if (i > 0) oss << ",";
         const auto& e = idx.entries[i];
@@ -906,6 +943,359 @@ std::vector<uint8_t> ArchiveReader::DecodeTlgToBmp(const uint8_t* data, size_t l
     put32(34, pixelBytes);
     std::memcpy(bmp.data() + 54, bgra.data(), pixelBytes);
     return bmp;
+}
+
+// =========================================================================
+// 4. Native Text Auto-Decoder (UTF-16LE / UTF-16BE / UTF-8 BOM)
+// =========================================================================
+std::string ArchiveReader::DecodeTextAuto(const uint8_t* data, size_t len) {
+    if (data == nullptr || len == 0) return {};
+    // UTF-8 BOM
+    if (len >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF) {
+        return std::string(reinterpret_cast<const char*>(data + 3), len - 3);
+    }
+    // UTF-16LE BOM
+    if (len >= 2 && data[0] == 0xFF && data[1] == 0xFE) {
+        return Utf16LeToUtf8(data + 2, (len - 2) / 2);
+    }
+    // UTF-16BE BOM
+    if (len >= 2 && data[0] == 0xFE && data[1] == 0xFF) {
+        std::string out;
+        size_t chars = (len - 2) / 2;
+        out.reserve(chars * 2);
+        for (size_t i = 0; i < chars; ++i) {
+            uint16_t cp = ReadBE16(data + 2 + i * 2);
+            if (cp <= 0x7F) out.push_back(static_cast<char>(cp));
+            else if (cp <= 0x7FF) {
+                out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+                out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            } else {
+                out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+                out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            }
+        }
+        return out;
+    }
+    // Heuristic UTF-16LE without BOM (many ASCII bytes interleaved with 0x00)
+    if (len >= 8 && (len % 2 == 0)) {
+        size_t sample = std::min<size_t>(len, 128);
+        size_t oddZeros = 0, evenZeros = 0;
+        for (size_t i = 0; i + 1 < sample; i += 2) {
+            if (data[i] == 0) evenZeros++;
+            if (data[i + 1] == 0) oddZeros++;
+        }
+        if (oddZeros > sample / 8 && evenZeros == 0) {
+            return Utf16LeToUtf8(data, len / 2);
+        }
+    }
+    return std::string(reinterpret_cast<const char*>(data), len);
+}
+
+// =========================================================================
+// 5. ONScripter nscript.dat XOR 0x84 Decoder
+// =========================================================================
+std::string ArchiveReader::DecodeNscriptDat(const uint8_t* data, size_t len) {
+    if (data == nullptr || len == 0) return {};
+    std::vector<uint8_t> decoded(len);
+    for (size_t i = 0; i < len; ++i) {
+        decoded[i] = data[i] ^ 0x84;
+    }
+    return DecodeTextAuto(decoded.data(), decoded.size());
+}
+
+// =========================================================================
+// 6. KirikiriZ / M2 Emote MDF + PSB (.scn) Binary Scenario Parser -> KAG3
+// =========================================================================
+namespace {
+
+struct PsbNode {
+    enum Kind { P_NULL, P_BOOL, P_INT, P_STR, P_ARRAY, P_OBJECT };
+    Kind kind = P_NULL;
+    bool boolVal = false;
+    int64_t intVal = 0;
+    std::string strVal;
+    std::vector<PsbNode> arrVal;
+    std::vector<std::pair<std::string, PsbNode>> objVal;
+
+    const PsbNode* Get(const std::string& key) const {
+        if (kind != P_OBJECT) return nullptr;
+        for (const auto& kv : objVal) {
+            if (kv.first == key) return &kv.second;
+        }
+        return nullptr;
+    }
+};
+
+class PsbReader {
+public:
+    explicit PsbReader(const uint8_t* d, size_t l) : data_(d), len_(l) {}
+
+    bool ParseRoot(PsbNode& outRoot) {
+        if (len_ < 44 || std::memcmp(data_, "PSB\0", 4) != 0) return false;
+        uint16_t version = ReadLE16(data_ + 4);
+        if (version < 2 || version > 4) return false;
+        uint32_t namesOff = ReadLE32(data_ + 12);
+        uint32_t stringsOff = ReadLE32(data_ + 16);
+        uint32_t stringsDataOff = ReadLE32(data_ + 20);
+        uint32_t rootOff = ReadLE32(data_ + 36);
+        if (namesOff >= len_ || stringsOff >= len_ || stringsDataOff >= len_ || rootOff >= len_) {
+            return false;
+        }
+        if (!LoadNames(namesOff)) return false;
+        if (!LoadStrings(stringsOff, stringsDataOff)) return false;
+        size_t pos = rootOff;
+        return ReadValue(pos, outRoot, 0);
+    }
+
+private:
+    const uint8_t* data_;
+    size_t len_;
+    std::vector<std::string> names_;
+    std::vector<std::string> strings_;
+
+    uint64_t ReadUIntN(size_t& pos, size_t nBytes) const {
+        if (pos + nBytes > len_) return 0;
+        uint64_t v = 0;
+        for (size_t i = 0; i < nBytes; ++i) {
+            v |= static_cast<uint64_t>(data_[pos + i]) << (i * 8);
+        }
+        pos += nBytes;
+        return v;
+    }
+
+    int64_t ReadSIntN(size_t& pos, size_t nBytes) const {
+        if (nBytes == 0 || pos + nBytes > len_) return 0;
+        uint64_t u = ReadUIntN(pos, nBytes);
+        if (nBytes < 8 && (u & (1ULL << (nBytes * 8 - 1)))) {
+            u |= (~0ULL << (nBytes * 8));
+        }
+        return static_cast<int64_t>(u);
+    }
+
+    bool ReadIntArray(size_t& pos, std::vector<uint64_t>& out) const {
+        if (pos >= len_) return false;
+        uint8_t countType = data_[pos++];
+        if (countType < 0x0D || countType > 0x10) return false;
+        uint64_t count = ReadUIntN(pos, countType - 0x0C);
+        if (pos >= len_ || count > 2000000) return false;
+        uint8_t elemType = data_[pos++];
+        if (elemType < 0x0D || elemType > 0x10) return false;
+        size_t elemSize = elemType - 0x0C;
+        if (pos + count * elemSize > len_) return false;
+        out.resize(static_cast<size_t>(count));
+        for (size_t i = 0; i < count; ++i) {
+            out[i] = ReadUIntN(pos, elemSize);
+        }
+        return true;
+    }
+
+    bool LoadNames(size_t off) {
+        size_t pos = off;
+        std::vector<uint64_t> offsets, parents, values;
+        if (!ReadIntArray(pos, offsets)) return false;
+        if (!ReadIntArray(pos, parents)) return false;
+        if (!ReadIntArray(pos, values)) return false;
+        names_.resize(values.size());
+        for (size_t i = 0; i < values.size(); ++i) {
+            std::string rev;
+            uint64_t node = values[i];
+            int guard = 0;
+            while (node < parents.size() && parents[node] != 0 && guard++ < 256) {
+                uint64_t parent = parents[node];
+                if (parent >= offsets.size()) break;
+                uint64_t ch = node - offsets[parent];
+                if (ch > 0 && ch < 128) rev.push_back(static_cast<char>(ch));
+                node = parent;
+            }
+            std::reverse(rev.begin(), rev.end());
+            names_[i] = std::move(rev);
+        }
+        return true;
+    }
+
+    bool LoadStrings(size_t off, size_t dataOff) {
+        size_t pos = off;
+        std::vector<uint64_t> strOffsets;
+        if (!ReadIntArray(pos, strOffsets)) return false;
+        strings_.resize(strOffsets.size());
+        for (size_t i = 0; i < strOffsets.size(); ++i) {
+            size_t sStart = dataOff + static_cast<size_t>(strOffsets[i]);
+            if (sStart >= len_) continue;
+            size_t sEnd = sStart;
+            while (sEnd < len_ && data_[sEnd] != 0) sEnd++;
+            strings_[i].assign(reinterpret_cast<const char*>(data_ + sStart), sEnd - sStart);
+        }
+        return true;
+    }
+
+    bool ReadValue(size_t& pos, PsbNode& out, int depth) const {
+        if (pos >= len_ || depth > 24) return false;
+        uint8_t t = data_[pos++];
+        if (t == 0x01) { out.kind = PsbNode::P_NULL; return true; }
+        if (t == 0x02) { out.kind = PsbNode::P_BOOL; out.boolVal = true; return true; }
+        if (t == 0x03) { out.kind = PsbNode::P_BOOL; out.boolVal = false; return true; }
+        if (t == 0x04) { out.kind = PsbNode::P_INT; out.intVal = 0; return true; }
+        if (t >= 0x05 && t <= 0x0C) {
+            out.kind = PsbNode::P_INT;
+            out.intVal = ReadSIntN(pos, t - 0x04);
+            return true;
+        }
+        if (t >= 0x15 && t <= 0x18) {
+            uint64_t idx = ReadUIntN(pos, t - 0x14);
+            out.kind = PsbNode::P_STR;
+            if (idx < strings_.size()) out.strVal = strings_[static_cast<size_t>(idx)];
+            return true;
+        }
+        if (t >= 0x19 && t <= 0x1C) {
+            ReadUIntN(pos, t - 0x18); // resource/chunk index
+            out.kind = PsbNode::P_NULL;
+            return true;
+        }
+        if (t == 0x1D) { out.kind = PsbNode::P_INT; out.intVal = 0; return true; }
+        if (t == 0x1E) { pos += 4; out.kind = PsbNode::P_INT; return true; }
+        if (t == 0x1F) { pos += 8; out.kind = PsbNode::P_INT; return true; }
+        if (t == 0x20) {
+            std::vector<uint64_t> elemOffs;
+            if (!ReadIntArray(pos, elemOffs)) return false;
+            size_t base = pos;
+            out.kind = PsbNode::P_ARRAY;
+            out.arrVal.reserve(elemOffs.size());
+            for (uint64_t eo : elemOffs) {
+                size_t p = base + static_cast<size_t>(eo);
+                PsbNode elem;
+                if (ReadValue(p, elem, depth + 1)) {
+                    out.arrVal.push_back(std::move(elem));
+                }
+            }
+            return true;
+        }
+        if (t == 0x21) {
+            std::vector<uint64_t> keyIds, valOffs;
+            if (!ReadIntArray(pos, keyIds)) return false;
+            if (!ReadIntArray(pos, valOffs)) return false;
+            size_t base = pos;
+            out.kind = PsbNode::P_OBJECT;
+            size_t count = std::min(keyIds.size(), valOffs.size());
+            out.objVal.reserve(count);
+            for (size_t i = 0; i < count; ++i) {
+                std::string k = (keyIds[i] < names_.size()) ? names_[static_cast<size_t>(keyIds[i])] : "";
+                size_t p = base + static_cast<size_t>(valOffs[i]);
+                PsbNode val;
+                if (ReadValue(p, val, depth + 1)) {
+                    out.objVal.emplace_back(std::move(k), std::move(val));
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+};
+
+} // namespace
+
+std::string ArchiveReader::ParsePsbScenarioToKag(const uint8_t* data, size_t len) {
+    if (data == nullptr || len < 16) return {};
+    std::vector<uint8_t> psbBuf;
+    const uint8_t* rawPtr = data;
+    size_t rawLen = len;
+
+    // Unwrap MDF (zlib compressed PSB) if header is "mdf\0"
+    if (std::memcmp(data, "mdf\0", 4) == 0 && len > 8) {
+        psbBuf = SteamCrypto::DecompressZlibOrGzip(data + 8, len - 8);
+        if (psbBuf.empty()) return {};
+        rawPtr = psbBuf.data();
+        rawLen = psbBuf.size();
+    }
+
+    PsbReader reader(rawPtr, rawLen);
+    PsbNode root;
+    if (!reader.ParseRoot(root)) return {};
+
+    std::ostringstream kag;
+    kag << "*start\n";
+    const PsbNode* scenes = root.Get("scenes");
+    if (scenes == nullptr || scenes->kind != PsbNode::P_ARRAY) {
+        return {};
+    }
+
+    int emittedLines = 0;
+    for (size_t si = 0; si < scenes->arrVal.size(); ++si) {
+        const PsbNode& sc = scenes->arrVal[si];
+        if (sc.kind != PsbNode::P_OBJECT) continue;
+
+        const PsbNode* labelNode = sc.Get("label");
+        if (labelNode != nullptr && labelNode->kind == PsbNode::P_STR && !labelNode->strVal.empty()) {
+            kag << "*" << labelNode->strVal << "\n";
+        } else {
+            kag << "*scene_" << si << "\n";
+        }
+
+        const PsbNode* texts = sc.Get("texts");
+        if (texts != nullptr && texts->kind == PsbNode::P_ARRAY) {
+            for (const auto& entry : texts->arrVal) {
+                if (entry.kind != PsbNode::P_ARRAY || entry.arrVal.empty()) continue;
+                std::string speaker;
+                std::string body;
+                std::string voice;
+                // KrkrZ PSB texts tuple: [speakerKey, displayName, textBody, voiceArray...]
+                if (entry.arrVal.size() >= 2 && entry.arrVal[1].kind == PsbNode::P_STR && !entry.arrVal[1].strVal.empty()) {
+                    speaker = entry.arrVal[1].strVal;
+                } else if (entry.arrVal[0].kind == PsbNode::P_STR) {
+                    speaker = entry.arrVal[0].strVal;
+                }
+                if (entry.arrVal.size() >= 3 && entry.arrVal[2].kind == PsbNode::P_STR) {
+                    body = entry.arrVal[2].strVal;
+                } else if (entry.arrVal.size() >= 2 && entry.arrVal[1].kind == PsbNode::P_STR) {
+                    body = entry.arrVal[1].strVal;
+                }
+                // Extract voice asset if present in element 3
+                if (entry.arrVal.size() >= 4 && entry.arrVal[3].kind == PsbNode::P_ARRAY && !entry.arrVal[3].arrVal.empty()) {
+                    const auto& v0 = entry.arrVal[3].arrVal[0];
+                    if (v0.kind == PsbNode::P_OBJECT) {
+                        const PsbNode* vFile = v0.Get("voice");
+                        if (vFile != nullptr && vFile->kind == PsbNode::P_STR) voice = vFile->strVal;
+                    }
+                }
+                // Strip Kirikiri inline ruby/control escape tags (%...;) and normalize newlines
+                std::string cleanBody;
+                cleanBody.reserve(body.size());
+                for (char c : body) {
+                    if (c == '\r' || c == '\n') cleanBody.push_back(' ');
+                    else cleanBody.push_back(c);
+                }
+                if (!voice.empty()) {
+                    kag << "[voice storage=\"" << voice << "\"]\n";
+                }
+                if (!cleanBody.empty()) {
+                    if (!speaker.empty()) {
+                        kag << "【" << speaker << "】" << cleanBody << "[p]\n";
+                    } else {
+                        kag << cleanBody << "[p]\n";
+                    }
+                    emittedLines++;
+                }
+            }
+        }
+
+        const PsbNode* selects = sc.Get("selects");
+        if (selects != nullptr && selects->kind == PsbNode::P_ARRAY && !selects->arrVal.empty()) {
+            for (const auto& sel : selects->arrVal) {
+                if (sel.kind != PsbNode::P_OBJECT) continue;
+                const PsbNode* tNode = sel.Get("text");
+                const PsbNode* lblNode = sel.Get("label");
+                if (tNode != nullptr && tNode->kind == PsbNode::P_STR && !tNode->strVal.empty()) {
+                    std::string target = (lblNode != nullptr && lblNode->kind == PsbNode::P_STR) ? lblNode->strVal : "scene_0";
+                    kag << "[choice text=\"" << tNode->strVal << "\" target=\"*" << target << "\"]\n";
+                }
+            }
+            kag << "[s]\n";
+        }
+    }
+
+    if (emittedLines == 0) return {};
+    kag << "[end]\n";
+    return kag.str();
 }
 
 } // namespace harmonygal

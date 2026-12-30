@@ -13,6 +13,13 @@ enum class ArchiveFormat {
     ONSCRIPTER_NSA
 };
 
+struct Xp3Segment {
+    uint64_t offset = 0;
+    uint64_t originalSize = 0;
+    uint64_t packedSize = 0;
+    bool compressed = false;
+};
+
 struct ArchiveEntry {
     std::string path;
     uint64_t offset = 0;
@@ -22,6 +29,7 @@ struct ArchiveEntry {
     uint32_t adler32 = 0;
     bool compressed = false;
     std::string prefixBytes; // Used by Ren'Py RPA v3 inline prefix
+    std::vector<Xp3Segment> segments; // Multi-segment Kirikiri XP3 storage
 };
 
 struct ArchiveIndex {
@@ -39,6 +47,9 @@ public:
     static int ExtractAll(const std::string& filePath, const std::string& outputDir);
     static std::string IndexToJson(const ArchiveIndex& idx);
     static std::vector<uint8_t> DecodeTlgToBmp(const uint8_t* data, size_t len);
+    static std::string ParsePsbScenarioToKag(const uint8_t* data, size_t len);
+    static std::string DecodeNscriptDat(const uint8_t* data, size_t len);
+    static std::string DecodeTextAuto(const uint8_t* data, size_t len);
 };
 
 } // namespace harmonygal

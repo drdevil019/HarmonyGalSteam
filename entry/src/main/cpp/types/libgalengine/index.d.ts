@@ -43,3 +43,9 @@ export const stopNativeAudio: (channel: string) => void;
 export const loadExternalEnginePlugin: (soPath: string, gameDir: string) => boolean;
 
 export const decodeTlgToBmp: (tlgBytes: ArrayBuffer) => ArrayBuffer;
+
+export const parsePsbScenario: (psbOrMdfBytes: ArrayBuffer) => string;
+
+export const decodeNscriptDat: (nscriptBytes: ArrayBuffer) => string;
+
+export const decodeTextAuto: (rawTextBytes: ArrayBuffer) => string;

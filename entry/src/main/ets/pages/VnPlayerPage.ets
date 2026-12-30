@@ -1,15 +1,18 @@
-// Fullscreen Landscape Native Galgame Player (XComponent C++ GLES3 + VnRuntimeVm + Steam Cloud Save Bridge)
+// Fullscreen Landscape PC-Grade Native Galgame Player for HarmonyOS NEXT
+// Features: C++17 libgalengine.so (XP3/RPA/NSA/TLG5/PSB) + Multi-Channel AVPlayer (BGM/Voice/SE)
+// + Typewriter Text Engine + Screen Shake/Flash/Fade + Video Cutscenes + Swipe Gestures
+// + 12-Slot Steam Cloud Save/Load + Backlog Voice Replay + In-Game Config + CG Gallery
 
 import { promptAction, router, window } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
 import { AppStorageKeys } from '../common/Constants';
-import { FileUtils } from '../common/FileUtils';
 import { Logger } from '../common/Logger';
 import { Utf8Codec } from '../common/ProtobufCodec';
 import { RuntimePreferences, VnBacklogEntry, VnChoiceOption, VnSaveSlot, VnSceneState } from '../model/GalgameModels';
 import { SteamGame } from '../model/SteamModels';
 import { SaveBridgeManager } from '../runtime/SaveBridgeManager';
-import { VnAssetResolver } from '../runtime/VnAssetResolver';
+import { GalleryAssetItem, VnAssetResolver } from '../runtime/VnAssetResolver';
+import { VnAudioManager } from '../runtime/VnAudioManager';
 import { VnRuntimeVm } from '../runtime/VnScriptEngine';
 import { SteamAuthService } from '../steam/SteamAuthService';
 import galEngine from 'libgalengine.so';
@@ -26,29 +29,62 @@ struct VnPlayerPage {
 
   @State game: SteamGame | null = null;
   @State scene: VnSceneState | null = null;
+  @State displayedText: string = '';
+  @State isTyping: boolean = false;
   @State autoMode: boolean = false;
   @State skipMode: boolean = false;
   @State hideHud: boolean = false;
   @State showBacklog: boolean = false;
   @State showSaveModal: boolean = false;
+  @State showSettingsModal: boolean = false;
+  @State showGalleryModal: boolean = false;
   @State saveModalMode: string = 'save'; // 'save' | 'load'
   @State saveSlots: VnSaveSlot[] = [];
+  @State galleryItems: GalleryAssetItem[] = [];
+  @State galleryPreviewSrc: string | Resource | null = null;
   @State cloudSyncBadge: string = '☁ 就绪';
   @State bgImageSrc: string | Resource = $rawfile('vn_assets/bg_sakura_evening.png');
   @State leftSpriteSrc: string | Resource | null = null;
   @State centerSpriteSrc: string | Resource | null = null;
   @State rightSpriteSrc: string | Resource | null = null;
-  @State visualSourceLabel: string = '高清 CG 引擎';
+  @State visualSourceLabel: string = 'PC 原生内核';
   @State bgFadeOpacity: number = 1.0;
+  @State stageOffsetX: number = 0;
+  @State stageOffsetY: number = 0;
+  @State flashOpacity: number = 0;
+  @State flashColor: string = '#FFFFFF';
+  @State activeVideoUri: string = '';
+  @State coverFitMode: boolean = true; // true = Cover fullscreen, false = Contain 16:9 letterbox
+  @State textSpeedCps: number = 48;
+  @State autoDelaySec: number = 2.4;
+  @State bgmVol: number = 72;
+  @State voiceVol: number = 95;
+  @State seVol: number = 80;
+  @State hasVoiceOnLine: boolean = false;
 
   private vm: VnRuntimeVm | null = null;
   private resolver: VnAssetResolver | null = null;
+  private audio: VnAudioManager | null = null;
   private lastBgKey: string = '';
+  private lastBgmKey: string = '';
   private autoTimer: number = -1;
+  private typeTimer: number = -1;
+  private fullTargetText: string = '';
   private startedAtMs: number = Date.now();
 
   aboutToAppear(): void {
     this.startedAtMs = Date.now();
+    if (this.prefs !== null) {
+      this.textSpeedCps = Math.max(15, Math.min(120, this.prefs.textSpeedCharsPerSec || 48));
+      this.autoDelaySec = Math.max(1.0, Math.min(5.0, (this.prefs.autoReadDelayMs || 2400) / 1000));
+      this.bgmVol = Math.round((this.prefs.bgmVolume ?? 0.72) * 100);
+      this.voiceVol = Math.round((this.prefs.voiceVolume ?? 0.95) * 100);
+      this.seVol = Math.round((this.prefs.seVolume ?? 0.80) * 100);
+    }
+    const ctx = getContext(this) as common.UIAbilityContext;
+    this.audio = new VnAudioManager(ctx);
+    this.audio.setVolumes(this.bgmVol / 100, this.voiceVol / 100, this.seVol / 100);
+
     this.applyLandscape(true);
     const params = router.getParams() as VnPlayerParams | undefined;
     if (params !== undefined && params.gameJson !== undefined) {
@@ -59,8 +95,9 @@ struct VnPlayerPage {
 
   aboutToDisappear(): void {
     this.stopAutoSkip();
+    this.stopTypewriter();
+    this.audio?.releaseAll();
     this.applyLandscape(false);
-    // Auto-flush Steam Cloud on exit if enabled
     if (this.game !== null && this.prefs !== null && this.prefs.autoCloudSyncOnExit) {
       const session = SteamAuthService.getInstance().getSession();
       SaveBridgeManager.getInstance().syncNowIfEnabled(session, this.game.appId, this.game.ufsRules, true);
@@ -90,11 +127,11 @@ struct VnPlayerPage {
     }
     const ctx = getContext(this) as common.UIAbilityContext;
     this.resolver = new VnAssetResolver(this.game.appId, this.game.installPath, ctx.cacheDir);
+    this.galleryItems = this.resolver.listGalleryAssets();
 
     let scriptText = '';
     let scriptName = 'first.ks';
 
-    // 1. Discover real sandbox / archive script via VnAssetResolver
     const discovered = this.resolver.discoverEntryScript(entryFile, this.game.zhName);
     if (discovered !== null) {
       scriptText = discovered.scriptText;
@@ -102,40 +139,146 @@ struct VnPlayerPage {
       this.visualSourceLabel = discovered.sourceLabel;
     }
 
-    // 2. Fallback to built-in rawfile Kirikiri KAG3 scenario if sandbox script absent
     if (scriptText.trim().length === 0) {
       try {
         const rawBytes = ctx.resourceManager.getRawFileContentSync('sample_vn/9999001/first.ks');
         scriptText = Utf8Codec.decode(rawBytes);
         scriptName = 'first.ks';
-        this.visualSourceLabel = '内置高清演示引擎';
+        this.visualSourceLabel = 'PC 原生内核 · 演示章';
       } catch (err) {
-        Logger.warn('VnPlayer', `Rawfile load fallback: ${String(err)}`);
-        scriptText = `*start\n[bg storage="bg_shrine_autumn"]\n[chara_show name="murasame" slot="center" storage="chara_murasame"]\n【系统】「《${this.game.zhName}》已启动。请确认游戏目录包含 .ks / .rpy / 0.txt 或有效 .xp3/.rpa 档案。」[p]\n[end]`;
+        Logger.warn('VnPlayer', `Rawfile load fallback: ${Logger.formatError(err)}`);
+        scriptText = `*start\n[bg storage="bg_shrine_autumn"]\n[bgm storage="bgm_shrine_autumn"]\n[chara_show name="murasame" slot="center" storage="chara_murasame"]\n【系统】「《${this.game.zhName}》已启动。」[p]\n[end]`;
       }
     }
 
-    this.vm = new VnRuntimeVm(this.game.appId, scriptName, scriptText, (achId: string) => {
-      promptAction.showToast({ message: `🏆 Steam 成就解锁：${achId}` });
-    });
+    this.vm = new VnRuntimeVm(
+      this.game.appId,
+      scriptName,
+      scriptText,
+      (achId: string) => {
+        promptAction.showToast({ message: `🏆 Steam 成就解锁：${achId}` });
+      },
+      (storage: string) => {
+        return this.resolver !== null ? this.resolver.loadNamedScript(storage) : null;
+      }
+    );
     this.advanceScene();
     this.refreshSlots();
   }
 
-  private syncSceneVisuals(next: VnSceneState): void {
+  private stopTypewriter(): void {
+    if (this.typeTimer >= 0) {
+      clearInterval(this.typeTimer);
+      this.typeTimer = -1;
+    }
+    this.isTyping = false;
+  }
+
+  private startTypewriter(fullText: string): void {
+    this.stopTypewriter();
+    this.fullTargetText = fullText;
+    if (this.skipMode || this.textSpeedCps >= 115 || fullText.length === 0) {
+      this.displayedText = fullText;
+      this.isTyping = false;
+      return;
+    }
+    this.displayedText = '';
+    this.isTyping = true;
+    const intervalMs = Math.max(12, Math.floor(1000 / this.textSpeedCps));
+    let cursor = 0;
+    this.typeTimer = setInterval(() => {
+      cursor += 1;
+      if (cursor >= this.fullTargetText.length) {
+        this.displayedText = this.fullTargetText;
+        this.stopTypewriter();
+      } else {
+        this.displayedText = this.fullTargetText.substring(0, cursor);
+      }
+    }, intervalMs);
+  }
+
+  private triggerVisualEffect(effect: string): void {
+    if (effect.length === 0) {
+      return;
+    }
+    if (effect === 'quake' || effect === 'shake' || effect === 'vpunch' || effect === 'hpunch') {
+      const steps: number[] = [14, -12, 10, -8, 5, -3, 0];
+      for (let i = 0; i < steps.length; i++) {
+        const offset = steps[i];
+        setTimeout(() => {
+          animateTo({ duration: 45, curve: Curve.Linear }, () => {
+            if (effect === 'vpunch') {
+              this.stageOffsetY = offset;
+            } else {
+              this.stageOffsetX = offset;
+            }
+          });
+        }, i * 50);
+      }
+    } else if (effect === 'flash' || effect === 'fade' || effect === 'fadeout') {
+      this.flashColor = effect === 'flash' ? '#FFFFFF' : '#000000';
+      this.flashOpacity = 0.85;
+      animateTo({ duration: 420, curve: Curve.EaseOut }, () => {
+        this.flashOpacity = 0;
+      });
+    }
+  }
+
+  private syncSceneMedia(next: VnSceneState): void {
     if (this.resolver !== null) {
       if (next.backgroundAsset !== this.lastBgKey) {
         this.lastBgKey = next.backgroundAsset;
-        this.bgFadeOpacity = 0.55;
+        this.bgFadeOpacity = 0.45;
         this.bgImageSrc = this.resolver.resolveBackground(next.backgroundAsset);
-        animateTo({ duration: 280, curve: Curve.EaseOut }, () => {
+        animateTo({ duration: 300, curve: Curve.EaseOut }, () => {
           this.bgFadeOpacity = 1.0;
         });
       }
       this.leftSpriteSrc = this.resolver.resolveSprite(next.leftSprite);
       this.centerSpriteSrc = this.resolver.resolveSprite(next.centerSprite);
       this.rightSpriteSrc = this.resolver.resolveSprite(next.rightSprite);
+
+      // Multi-channel audio sync (BGM / Voice / SE)
+      if (next.bgmAsset !== this.lastBgmKey) {
+        this.lastBgmKey = next.bgmAsset;
+        if (next.bgmAsset.length === 0) {
+          this.audio?.stopBgm();
+        } else {
+          const bgmSrc = this.resolver.resolveAudio(next.bgmAsset, 'bgm');
+          if (bgmSrc !== null) {
+            this.audio?.playBgm(bgmSrc);
+          }
+        }
+      }
+      if (next.voiceAsset.length > 0) {
+        const vSrc = this.resolver.resolveAudio(next.voiceAsset, 'voice');
+        if (vSrc !== null) {
+          this.hasVoiceOnLine = true;
+          this.audio?.playVoice(vSrc);
+        } else {
+          this.hasVoiceOnLine = false;
+        }
+      } else {
+        this.hasVoiceOnLine = false;
+      }
+      if (next.seAsset.length > 0) {
+        const seSrc = this.resolver.resolveAudio(next.seAsset, 'se');
+        if (seSrc !== null) {
+          this.audio?.playSe(seSrc);
+        }
+      }
+      if (next.videoAsset.length > 0) {
+        const vidUri = this.resolver.resolveVideo(next.videoAsset);
+        if (vidUri !== null) {
+          this.activeVideoUri = vidUri;
+        }
+      }
     }
+
+    if (next.pendingEffect.length > 0) {
+      this.triggerVisualEffect(next.pendingEffect);
+    }
+
     galEngine.setVnSceneVisual(
       next.backgroundAsset,
       next.leftSprite,
@@ -144,13 +287,34 @@ struct VnPlayerPage {
     );
   }
 
+  private handlePrimaryTap(): void {
+    if (this.activeVideoUri.length > 0) {
+      return;
+    }
+    if (this.hideHud) {
+      this.hideHud = false;
+      return;
+    }
+    if (this.showBacklog || this.showSaveModal || this.showSettingsModal || this.showGalleryModal) {
+      return;
+    }
+    if (this.isTyping) {
+      this.stopTypewriter();
+      this.displayedText = this.fullTargetText;
+      return;
+    }
+    this.advanceScene();
+  }
+
   private advanceScene(): void {
     if (this.vm === null) {
       return;
     }
     const next = this.vm.step();
     this.scene = this.vm.exportSnapshot();
-    this.syncSceneVisuals(next);
+    this.syncSceneMedia(next);
+    const body = next.finished ? '（本章节已结束 — 点击读档、鉴赏或左上角返回）' : next.dialogueText;
+    this.startTypewriter(body);
     if (next.finished || next.activeChoices.length > 0) {
       this.stopAutoSkip();
     }
@@ -160,9 +324,14 @@ struct VnPlayerPage {
     if (this.vm === null) {
       return;
     }
+    const clickSe = this.resolver?.resolveAudio('se_chime', 'se');
+    if (clickSe !== null && clickSe !== undefined) {
+      this.audio?.playSe(clickSe);
+    }
     const next = this.vm.selectChoice(index);
     this.scene = this.vm.exportSnapshot();
-    this.syncSceneVisuals(next);
+    this.syncSceneMedia(next);
+    this.startTypewriter(next.dialogueText);
   }
 
   private toggleAuto(): void {
@@ -194,10 +363,24 @@ struct VnPlayerPage {
     if (!this.autoMode && !this.skipMode) {
       return;
     }
-    const delay = this.skipMode ? 140 : (this.prefs?.autoReadDelayMs ?? 2400);
+    const delay = this.skipMode ? 140 : Math.round(this.autoDelaySec * 1000);
     this.autoTimer = setInterval(() => {
+      if (this.isTyping && !this.skipMode) {
+        return; // wait for typewriter to finish before advancing in Auto mode
+      }
       this.advanceScene();
     }, delay);
+  }
+
+  private applyLiveAudioVolumes(): void {
+    this.audio?.setVolumes(this.bgmVol / 100, this.voiceVol / 100, this.seVol / 100);
+    if (this.prefs !== null) {
+      this.prefs.textSpeedCharsPerSec = this.textSpeedCps;
+      this.prefs.autoReadDelayMs = Math.round(this.autoDelaySec * 1000);
+      this.prefs.bgmVolume = this.bgmVol / 100;
+      this.prefs.voiceVolume = this.voiceVol / 100;
+      this.prefs.seVolume = this.seVol / 100;
+    }
   }
 
   private getPrimaryUfsRoot(): string {
@@ -252,9 +435,34 @@ struct VnPlayerPage {
     }
     const restored = this.vm.restoreSnapshot(loaded.sceneState);
     this.scene = this.vm.exportSnapshot();
-    this.syncSceneVisuals(restored);
+    this.syncSceneMedia(restored);
+    this.startTypewriter(restored.dialogueText);
     this.showSaveModal = false;
     promptAction.showToast({ message: `已读取槽位 ${slotId + 1}` });
+  }
+
+  private spriteOpacityForSlot(slotAsset: string): number {
+    if (this.scene === null || this.scene.activeChoices.length > 0) {
+      return 0.55;
+    }
+    const multiCount = (this.leftSpriteSrc !== null ? 1 : 0) +
+      (this.centerSpriteSrc !== null ? 1 : 0) +
+      (this.rightSpriteSrc !== null ? 1 : 0);
+    if (multiCount <= 1 || this.scene.speaker.length === 0) {
+      return 1.0;
+    }
+    const spk = this.scene.speaker.toLowerCase();
+    const asset = slotAsset.toLowerCase();
+    if (
+      (spk.includes('丛雨') && asset.includes('murasame')) ||
+      (spk.includes('芳乃') && asset.includes('murasame')) ||
+      (spk.includes('空') && asset.includes('sora')) ||
+      (spk.includes('美羽') && asset.includes('miu')) ||
+      asset.includes(spk)
+    ) {
+      return 1.0;
+    }
+    return 0.80;
   }
 
   build() {
@@ -268,32 +476,45 @@ struct VnPlayerPage {
         .width('100%')
         .height('100%')
 
-      // Layer 2: Fullscreen Visual Novel Background CG (Real Steam/XP3/RPA/TLG or High-Res Anime CG)
+      // Layer 2: Fullscreen Visual Novel Background CG (with Shake/Fade & Cover/16:9 Fit toggle)
       Image(this.bgImageSrc)
         .width('100%')
         .height('100%')
-        .objectFit(ImageFit.Cover)
+        .objectFit(this.coverFitMode ? ImageFit.Cover : ImageFit.Contain)
         .opacity(this.bgFadeOpacity)
         .interpolation(ImageInterpolation.High)
+        .translate({ x: this.stageOffsetX, y: this.stageOffsetY })
         .onClick(() => {
           galEngine.triggerVnTouch(0.5, 0.45, 0);
-          if (this.hideHud) {
-            this.hideHud = false;
-          } else if (!this.showBacklog && !this.showSaveModal) {
-            this.advanceScene();
-          }
+          this.handlePrimaryTap();
         })
+        .gesture(
+          SwipeGesture({ direction: SwipeDirection.All })
+            .onAction((event: GestureEvent) => {
+              const angle = event.angle;
+              if (angle > -135 && angle < -45) {
+                // Swipe Up -> Backlog
+                this.showBacklog = true;
+              } else if (angle > 45 && angle < 135) {
+                // Swipe Down -> Toggle Hide HUD
+                this.hideHud = !this.hideHud;
+              } else if (Math.abs(angle) > 135) {
+                // Swipe Left -> Advance
+                this.handlePrimaryTap();
+              }
+            })
+        )
 
-      // Layer 3: Multi-Slot Anime Character Sprite (Tachie) Stage (fully click-through & tucked neatly behind dialogue box)
+      // Layer 3: Multi-Slot Anime Character Sprite Stage (click-through, spotlight dimming, tucked behind dialogue)
       if (this.scene !== null) {
         Row() {
-          // Left Character Slot
           Column() {
             if (this.leftSpriteSrc !== null) {
               Image(this.leftSpriteSrc)
                 .height('92%')
                 .objectFit(ImageFit.Contain)
                 .interpolation(ImageInterpolation.High)
+                .opacity(this.spriteOpacityForSlot(this.scene.leftSprite))
                 .hitTestBehavior(HitTestMode.None)
             }
           }
@@ -303,13 +524,13 @@ struct VnPlayerPage {
           .alignItems(HorizontalAlign.Center)
           .hitTestBehavior(HitTestMode.None)
 
-          // Center Character Slot
           Column() {
             if (this.centerSpriteSrc !== null) {
               Image(this.centerSpriteSrc)
                 .height('96%')
                 .objectFit(ImageFit.Contain)
                 .interpolation(ImageInterpolation.High)
+                .opacity(this.spriteOpacityForSlot(this.scene.centerSprite))
                 .hitTestBehavior(HitTestMode.None)
             }
           }
@@ -319,13 +540,13 @@ struct VnPlayerPage {
           .alignItems(HorizontalAlign.Center)
           .hitTestBehavior(HitTestMode.None)
 
-          // Right Character Slot
           Column() {
             if (this.rightSpriteSrc !== null) {
               Image(this.rightSpriteSrc)
                 .height('92%')
                 .objectFit(ImageFit.Contain)
                 .interpolation(ImageInterpolation.High)
+                .opacity(this.spriteOpacityForSlot(this.scene.rightSprite))
                 .hitTestBehavior(HitTestMode.None)
             }
           }
@@ -338,11 +559,52 @@ struct VnPlayerPage {
         .width('100%')
         .height('90%')
         .padding({ left: 24, right: 24, bottom: 26 })
-        .opacity(this.scene.activeChoices.length > 0 ? 0.55 : 1.0)
+        .translate({ x: this.stageOffsetX * 0.6, y: this.stageOffsetY * 0.6 })
         .hitTestBehavior(HitTestMode.None)
       }
 
-      // Layer 3: Interactive Branch Choice Overlay (positioned cleanly above dialogue box with elevated zIndex)
+      // Layer 3.5: Flash / Fade Screen Transition Overlay
+      if (this.flashOpacity > 0.01) {
+        Column()
+          .width('100%')
+          .height('100%')
+          .backgroundColor(this.flashColor)
+          .opacity(this.flashOpacity)
+          .hitTestBehavior(HitTestMode.None)
+          .zIndex(15)
+      }
+
+      // Layer 3.8: Video Cutscene Player (when script triggers [video])
+      if (this.activeVideoUri.length > 0) {
+        Stack({ alignContent: Alignment.TopEnd }) {
+          Video({ src: this.activeVideoUri })
+            .autoPlay(true)
+            .controls(false)
+            .objectFit(ImageFit.Contain)
+            .width('100%')
+            .height('100%')
+            .onFinish(() => {
+              this.activeVideoUri = '';
+              this.advanceScene();
+            })
+          Button('跳过影片 »')
+            .height(32)
+            .fontSize(12)
+            .backgroundColor('#AA131726')
+            .fontColor('#FFFFFF')
+            .margin({ top: 14, right: 16 })
+            .onClick(() => {
+              this.activeVideoUri = '';
+              this.advanceScene();
+            })
+        }
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#000000')
+        .zIndex(40)
+      }
+
+      // Layer 4: Interactive Branch Choice Overlay
       if (this.scene !== null && this.scene.activeChoices.length > 0) {
         Column({ space: 12 }) {
           ForEach(this.scene.activeChoices, (choice: VnChoiceOption, idx: number) => {
@@ -366,7 +628,7 @@ struct VnPlayerPage {
         .zIndex(20)
       }
 
-      // Layer 4: Top Status Strip
+      // Layer 5: Top Status Strip
       if (!this.hideHud) {
         Row({ space: 8 }) {
           Button('← 退出')
@@ -385,6 +647,24 @@ struct VnPlayerPage {
 
           Blank()
 
+          Button('🖼 鉴赏')
+            .height(28)
+            .fontSize(11)
+            .backgroundColor('#AA1C2238')
+            .fontColor('#DCE3FF')
+            .onClick(() => {
+              this.showGalleryModal = true;
+            })
+
+          Button('⚙ 设置')
+            .height(28)
+            .fontSize(11)
+            .backgroundColor('#AA1C2238')
+            .fontColor('#DCE3FF')
+            .onClick(() => {
+              this.showSettingsModal = true;
+            })
+
           Text(this.cloudSyncBadge)
             .fontSize(11)
             .fontColor('#2EE59D')
@@ -395,33 +675,48 @@ struct VnPlayerPage {
         .width('100%')
         .padding({ left: 16, right: 16, top: 10 })
         .position({ x: 0, y: 0 })
+        .zIndex(12)
       }
 
-      // Layer 5: Visual Novel Dialogue Box & Quick Action Bar
+      // Layer 6: PC-Style Visual Novel Dialogue Box & Quick Action Bar
       if (!this.hideHud && this.scene !== null) {
         Column({ space: 8 }) {
-          if (this.scene.speaker.length > 0) {
-            Text(this.scene.speaker)
-              .fontSize(14)
-              .fontWeight(FontWeight.Bold)
-              .fontColor('#FFFFFF')
-              .padding({ left: 14, right: 14, top: 4, bottom: 4 })
-              .borderRadius(8)
-              .linearGradient({
-                angle: 90,
-                colors: [['#7C5CFF', 0.0], ['#FF6B9E', 1.0]]
-              })
+          Row({ space: 8 }) {
+            if (this.scene.speaker.length > 0) {
+              Text(this.scene.speaker)
+                .fontSize(14)
+                .fontWeight(FontWeight.Bold)
+                .fontColor('#FFFFFF')
+                .padding({ left: 14, right: 14, top: 4, bottom: 4 })
+                .borderRadius(8)
+                .linearGradient({
+                  angle: 90,
+                  colors: [['#7C5CFF', 0.0], ['#FF6B9E', 1.0]]
+                })
+            }
+            if (this.hasVoiceOnLine) {
+              Button('🔊 重播语音')
+                .height(24)
+                .fontSize(10)
+                .backgroundColor('#332EE59D')
+                .fontColor('#2EE59D')
+                .borderRadius(6)
+                .onClick(() => {
+                  this.audio?.replayLastVoice();
+                })
+            }
           }
+          .width('100%')
 
-          Text(this.scene.finished ? '（本章节已结束 — 点击读档或左上角返回）' : this.scene.dialogueText)
+          Text(this.displayedText + (this.isTyping ? '▌' : ''))
             .fontSize(16)
             .lineHeight(24)
             .fontColor('#F5F7FF')
             .width('100%')
             .constraintSize({ minHeight: 54 })
-            .onClick(() => this.advanceScene())
+            .onClick(() => this.handlePrimaryTap())
 
-          Row({ space: 8 }) {
+          Row({ space: 6 }) {
             this.hudButton(this.autoMode ? 'Auto ●' : 'Auto', this.autoMode, () => this.toggleAuto())
             this.hudButton(this.skipMode ? 'Skip ●' : 'Skip', this.skipMode, () => this.toggleSkip())
             this.hudButton('回看 Log', this.showBacklog, () => {
@@ -447,23 +742,20 @@ struct VnPlayerPage {
         .width('94%')
         .padding(14)
         .margin({ bottom: 14 })
-        .backgroundColor('#D8121626')
+        .backgroundColor('#DD121626')
         .borderRadius(16)
         .border({ width: 1, color: '#44FFFFFF' })
         .alignItems(HorizontalAlign.Start)
-        .onClick(() => {
-          if (!this.showBacklog && !this.showSaveModal) {
-            this.advanceScene();
-          }
-        })
+        .zIndex(10)
+        .onClick(() => this.handlePrimaryTap())
       }
 
-      // Layer 6: Backlog Overlay
+      // Layer 7: Backlog Overlay (with per-line voice replay)
       if (this.showBacklog && this.scene !== null) {
         Column({ space: 10 }) {
           Row() {
-            Text('📜 对话回看 (Backlog)')
-              .fontSize(16)
+            Text('📜 对话回看 (Backlog · 上滑快速呼出)')
+              .fontSize(15)
               .fontWeight(FontWeight.Bold)
               .fontColor('#FFFFFF')
               .layoutWeight(1)
@@ -480,22 +772,39 @@ struct VnPlayerPage {
           List({ space: 8 }) {
             ForEach(this.scene.backlog, (item: VnBacklogEntry, idx: number) => {
               ListItem() {
-                Column({ space: 2 }) {
-                  if (item.speaker.length > 0) {
-                    Text(item.speaker)
-                      .fontSize(12)
-                      .fontWeight(FontWeight.Bold)
-                      .fontColor('#FF6B9E')
+                Row({ space: 8 }) {
+                  Column({ space: 2 }) {
+                    if (item.speaker.length > 0) {
+                      Text(item.speaker)
+                        .fontSize(12)
+                        .fontWeight(FontWeight.Bold)
+                        .fontColor('#FF6B9E')
+                    }
+                    Text(item.text)
+                      .fontSize(14)
+                      .fontColor('#E4E8F7')
                   }
-                  Text(item.text)
-                    .fontSize(14)
-                    .fontColor('#E4E8F7')
+                  .layoutWeight(1)
+                  .alignItems(HorizontalAlign.Start)
+
+                  if (item.voiceAsset.length > 0) {
+                    Button('🔊')
+                      .height(28)
+                      .width(36)
+                      .fontSize(12)
+                      .backgroundColor('#28304F')
+                      .onClick(() => {
+                        const src = this.resolver?.resolveAudio(item.voiceAsset, 'voice');
+                        if (src !== null && src !== undefined) {
+                          this.audio?.playVoice(src);
+                        }
+                      })
+                  }
                 }
                 .width('100%')
                 .padding(8)
                 .backgroundColor('#181C2B')
                 .borderRadius(8)
-                .alignItems(HorizontalAlign.Start)
               }
             }, (item: VnBacklogEntry, idx: number) => `${item.commandIndex}_${idx}`)
           }
@@ -504,16 +813,186 @@ struct VnPlayerPage {
         .width('84%')
         .height('80%')
         .padding(16)
-        .backgroundColor('#F0101320')
+        .backgroundColor('#F2101320')
         .borderRadius(16)
         .margin({ bottom: 36 })
+        .zIndex(30)
       }
 
-      // Layer 7: Save / Load Slots Overlay
+      // Layer 8: 12-Slot Save / Load Modal (opaque scrim prevents dialogue bleed-through)
       if (this.showSaveModal) {
+        Stack({ alignContent: Alignment.Center }) {
+          Column({ space: 10 }) {
+            Row() {
+              Text(this.saveModalMode === 'save' ? '💾 存档位 (12 槽位 · 自动同步 Steam Cloud)' : '📂 读取存档 (12 槽位)')
+                .fontSize(15)
+                .fontWeight(FontWeight.Bold)
+                .fontColor('#FFFFFF')
+                .layoutWeight(1)
+              Button('关闭')
+                .height(30)
+                .fontSize(12)
+                .backgroundColor('#2C334E')
+                .onClick(() => {
+                  this.showSaveModal = false;
+                })
+            }
+            .width('100%')
+
+            Grid() {
+              ForEach([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], (slotId: number) => {
+                GridItem() {
+                  this.buildSlotTile(slotId)
+                }
+              }, (slotId: number) => `slot_${slotId}_${this.saveSlots.length}`)
+            }
+            .columnsTemplate('1fr 1fr 1fr 1fr')
+            .rowsGap(8)
+            .columnsGap(8)
+            .layoutWeight(1)
+          }
+          .width('88%')
+          .height('80%')
+          .padding(16)
+          .backgroundColor('#FA121626')
+          .borderRadius(16)
+          .border({ width: 1, color: '#44FFFFFF' })
+          .margin({ top: 36 })
+        }
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#B8080A12')
+        .zIndex(30)
+      }
+
+      // Layer 9: In-Game PC Config Modal (opaque scrim + clean top clearance)
+      if (this.showSettingsModal) {
+        Stack({ alignContent: Alignment.Center }) {
+          Column({ space: 8 }) {
+            Row() {
+              Text('⚙ 游戏内设置 (PC 级体验配置)')
+                .fontSize(15)
+                .fontWeight(FontWeight.Bold)
+                .fontColor('#FFFFFF')
+                .layoutWeight(1)
+              Button('完成')
+                .height(30)
+                .fontSize(12)
+                .backgroundColor('#7C5CFF')
+                .onClick(() => {
+                  this.applyLiveAudioVolumes();
+                  this.showSettingsModal = false;
+                })
+            }
+            .width('100%')
+
+            Row({ space: 12 }) {
+              Text(`文字速度：${this.textSpeedCps >= 115 ? '瞬间' : `${this.textSpeedCps} 字/秒`}`)
+                .fontSize(12)
+                .fontColor('#DCE3FF')
+                .width(140)
+              Slider({ value: this.textSpeedCps, min: 15, max: 120, step: 5 })
+                .layoutWeight(1)
+                .onChange((v: number) => {
+                  this.textSpeedCps = Math.round(v);
+                })
+            }
+            .width('100%')
+
+            Row({ space: 12 }) {
+              Text(`Auto 间隔：${this.autoDelaySec.toFixed(1)} 秒`)
+                .fontSize(12)
+                .fontColor('#DCE3FF')
+                .width(140)
+              Slider({ value: this.autoDelaySec * 10, min: 10, max: 50, step: 2 })
+                .layoutWeight(1)
+                .onChange((v: number) => {
+                  this.autoDelaySec = v / 10;
+                })
+            }
+            .width('100%')
+
+            Row({ space: 12 }) {
+              Text(`BGM 音量：${this.bgmVol}%`)
+                .fontSize(12)
+                .fontColor('#DCE3FF')
+                .width(140)
+              Slider({ value: this.bgmVol, min: 0, max: 100, step: 2 })
+                .layoutWeight(1)
+                .onChange((v: number) => {
+                  this.bgmVol = Math.round(v);
+                  this.applyLiveAudioVolumes();
+                })
+            }
+            .width('100%')
+
+            Row({ space: 12 }) {
+              Text(`语音 (CV) 音量：${this.voiceVol}%`)
+                .fontSize(12)
+                .fontColor('#DCE3FF')
+                .width(140)
+              Slider({ value: this.voiceVol, min: 0, max: 100, step: 2 })
+                .layoutWeight(1)
+                .onChange((v: number) => {
+                  this.voiceVol = Math.round(v);
+                  this.applyLiveAudioVolumes();
+                })
+            }
+            .width('100%')
+
+            Row({ space: 12 }) {
+              Text(`音效 (SE) 音量：${this.seVol}%`)
+                .fontSize(12)
+                .fontColor('#DCE3FF')
+                .width(140)
+              Slider({ value: this.seVol, min: 0, max: 100, step: 2 })
+                .layoutWeight(1)
+                .onChange((v: number) => {
+                  this.seVol = Math.round(v);
+                  this.applyLiveAudioVolumes();
+                })
+            }
+            .width('100%')
+
+            Row({ space: 10 }) {
+              Text('画面比例模式：')
+                .fontSize(12)
+                .fontColor('#DCE3FF')
+              Button(this.coverFitMode ? '铺满全面屏 (Cover) ✓' : '铺满全面屏 (Cover)')
+                .height(28)
+                .fontSize(11)
+                .backgroundColor(this.coverFitMode ? '#7C5CFF' : '#252B46')
+                .onClick(() => {
+                  this.coverFitMode = true;
+                })
+              Button(!this.coverFitMode ? '原版 16:9 无裁剪 ✓' : '原版 16:9 无裁剪')
+                .height(28)
+                .fontSize(11)
+                .backgroundColor(!this.coverFitMode ? '#7C5CFF' : '#252B46')
+                .onClick(() => {
+                  this.coverFitMode = false;
+                })
+            }
+            .width('100%')
+          }
+          .width('78%')
+          .padding(16)
+          .backgroundColor('#FA121626')
+          .borderRadius(16)
+          .border({ width: 1, color: '#44FFFFFF' })
+          .margin({ top: 38 })
+        }
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#B8080A12')
+        .zIndex(32)
+      }
+
+      // Layer 10: CG Gallery Viewer Modal
+      if (this.showGalleryModal) {
         Column({ space: 10 }) {
           Row() {
-            Text(this.saveModalMode === 'save' ? '💾 选择存档槽位 (自动同步 Steam Cloud)' : '📂 选择要读取的存档')
+            Text(`🖼 CG 鉴赏室 (${this.galleryItems.length} 张可用)`)
               .fontSize(15)
               .fontWeight(FontWeight.Bold)
               .fontColor('#FFFFFF')
@@ -523,29 +1002,71 @@ struct VnPlayerPage {
               .fontSize(12)
               .backgroundColor('#2C334E')
               .onClick(() => {
-                this.showSaveModal = false;
+                this.galleryPreviewSrc = null;
+                this.showGalleryModal = false;
               })
           }
           .width('100%')
 
-          Grid() {
-            ForEach([0, 1, 2, 3, 4, 5], (slotId: number) => {
-              GridItem() {
-                this.buildSlotTile(slotId)
-              }
-            }, (slotId: number) => `slot_${slotId}_${this.saveSlots.length}`)
+          if (this.galleryPreviewSrc !== null) {
+            Stack({ alignContent: Alignment.BottomEnd }) {
+              Image(this.galleryPreviewSrc)
+                .width('100%')
+                .height('100%')
+                .objectFit(ImageFit.Contain)
+                .onClick(() => {
+                  this.galleryPreviewSrc = null;
+                })
+              Text('点击图片返回缩略图')
+                .fontSize(11)
+                .fontColor('#FFFFFF')
+                .backgroundColor('#AA000000')
+                .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+                .borderRadius(6)
+                .margin(10)
+            }
+            .layoutWeight(1)
+            .width('100%')
+            .backgroundColor('#000000')
+            .borderRadius(10)
+          } else {
+            Grid() {
+              ForEach(this.galleryItems, (item: GalleryAssetItem) => {
+                GridItem() {
+                  Column({ space: 4 }) {
+                    Image(item.source)
+                      .width('100%')
+                      .height(90)
+                      .objectFit(ImageFit.Cover)
+                      .borderRadius(8)
+                    Text(item.label)
+                      .fontSize(11)
+                      .fontColor('#DCE3FF')
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  }
+                  .padding(6)
+                  .backgroundColor('#181C2B')
+                  .borderRadius(10)
+                  .onClick(() => {
+                    this.galleryPreviewSrc = item.source;
+                  })
+                }
+              }, (item: GalleryAssetItem) => item.id)
+            }
+            .columnsTemplate('1fr 1fr 1fr')
+            .rowsGap(10)
+            .columnsGap(10)
+            .layoutWeight(1)
           }
-          .columnsTemplate('1fr 1fr 1fr')
-          .rowsGap(10)
-          .columnsGap(10)
-          .layoutWeight(1)
         }
-        .width('86%')
-        .height('76%')
+        .width('88%')
+        .height('82%')
         .padding(16)
-        .backgroundColor('#F2101320')
+        .backgroundColor('#F4101320')
         .borderRadius(16)
-        .margin({ bottom: 36 })
+        .margin({ bottom: 28 })
+        .zIndex(34)
       }
     }
     .width('100%')
@@ -558,7 +1079,7 @@ struct VnPlayerPage {
     Button(label)
       .height(28)
       .fontSize(11)
-      .padding({ left: 10, right: 10 })
+      .padding({ left: 9, right: 9 })
       .backgroundColor(active ? '#7C5CFF' : '#252B46')
       .fontColor('#FFFFFF')
       .borderRadius(8)
@@ -567,20 +1088,20 @@ struct VnPlayerPage {
 
   @Builder
   private buildSlotTile(slotId: number) {
-    Column({ space: 4 }) {
+    Column({ space: 3 }) {
       Text(`槽位 ${slotId + 1}`)
-        .fontSize(13)
+        .fontSize(12)
         .fontWeight(FontWeight.Bold)
         .fontColor('#7CA6FF')
       Text(this.findSlotPreview(slotId))
-        .fontSize(11)
+        .fontSize(10)
         .fontColor('#D1D7EC')
-        .maxLines(3)
+        .maxLines(2)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
     }
     .width('100%')
-    .height(92)
-    .padding(10)
+    .height(70)
+    .padding(8)
     .backgroundColor('#1A1F33')
     .borderRadius(10)
     .border({ width: 1, color: '#313A5E' })

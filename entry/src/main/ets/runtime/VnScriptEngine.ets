@@ -1,6 +1,8 @@
 // Unified Multi-Dialect Visual Novel Script Compiler & Runtime VM (Pure Strict ArkTS)
-// Supports Kirikiri KAG3 (.ks), Ren'Py (.rpy), and ONScripter (0.txt) script subsets
-// with full dialogue, backgrounds, sprites, BGM/voice, choices, variables, branching, backlog, and instant save/load.
+// Supports Kirikiri KAG3 (.ks & @tag & multi-file jump/call), Ren'Py (.rpy with define/image/voice/with),
+// ONScripter (0.txt / nscript.dat), and KirikiriZ PSB-transpiled KAG3 scripts
+// with dialogue, backgrounds, sprites, BGM/Voice/SE, visual effects, video cutscenes, choices, variables,
+// subroutine call stack, backlog with voice replay, and instant save/load.
 
 import {
   VnBacklogEntry,
@@ -10,22 +12,29 @@ import {
   VnScriptCommand
 } from '../model/GalgameModels';
 
+export interface VnCallFrame {
+  scriptName: string;
+  commands: VnScriptCommand[];
+  labelIndex: Map<string, number>;
+  returnIndex: number;
+}
+
 export class VnScriptCompiler {
   static detectDialect(scriptText: string, filename: string = ''): string {
     const lowerName = filename.toLowerCase();
     if (lowerName.endsWith('.rpy')) {
       return 'renpy';
     }
-    if (lowerName.endsWith('0.txt') || lowerName.endsWith('.ons')) {
+    if (lowerName.endsWith('0.txt') || lowerName.endsWith('.ons') || lowerName.endsWith('nscript.dat')) {
       return 'onscripter';
     }
-    if (lowerName.endsWith('.ks') || scriptText.includes('[bg ') || scriptText.includes('[p]')) {
+    if (lowerName.endsWith('.ks') || scriptText.includes('[bg ') || scriptText.includes('[p]') || /^@(bg|playbgm|chara_show|jump)\b/m.test(scriptText)) {
       return 'kirikiri';
     }
     if (/^\s*label\s+\w+\s*:/m.test(scriptText)) {
       return 'renpy';
     }
-    if (/^\s*(bg|ld|select|goto)\s+/m.test(scriptText)) {
+    if (/^\s*(bg|ld|select|goto|gosub)\s+/m.test(scriptText)) {
       return 'onscripter';
     }
     return 'kirikiri';
@@ -70,7 +79,7 @@ export class VnScriptCompiler {
     return attrs;
   }
 
-  // Kirikiri KAG3 (.ks) compiler
+  // Kirikiri KAG3 (.ks) compiler (supports both [tag ...] and @tag ... syntax)
   static compileKirikiriKag(scriptText: string): VnScriptCommand[] {
     const commands: VnScriptCommand[] = [];
     const lines = scriptText.split(/\r?\n/);
@@ -82,6 +91,93 @@ export class VnScriptCompiler {
         cmd.choices = pendingChoices.slice();
         commands.push(cmd);
         pendingChoices = [];
+      }
+    };
+
+    const emitKagTag = (tagRaw: string, attrText: string): void => {
+      const tag = tagRaw.toLowerCase();
+      const attrs = attrText.length > 0 ? VnScriptCompiler.parseTagAttrs(attrText) : new Map<string, string>();
+
+      if (tag === 'choice' || tag === 'link') {
+        pendingChoices.push({
+          text: attrs.get('text') ?? '继续',
+          targetLabel: (attrs.get('target') ?? '').replace(/^\*/, ''),
+          conditionVar: attrs.get('cond') ?? ''
+        });
+        return;
+      }
+      if (tag === 's') {
+        flushChoices();
+        return;
+      }
+      if (tag === 'cm' || tag === 'er' || tag === 'wait' || tag === 'wt' || tag === 'wb' || tag === 'ws' || tag === 'trans') {
+        return;
+      }
+
+      flushChoices();
+      if (tag === 'bg' || tag === 'image' || tag === 'cg') {
+        const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.BACKGROUND);
+        cmd.asset = attrs.get('storage') ?? attrs.get('file') ?? '';
+        commands.push(cmd);
+      } else if (tag === 'chara_show' || tag === 'fg' || tag === 'ld' || tag === 'stand') {
+        const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.SPRITE);
+        cmd.speaker = attrs.get('name') ?? '';
+        cmd.slot = attrs.get('slot') ?? attrs.get('pos') ?? 'center';
+        cmd.asset = attrs.get('storage') ?? attrs.get('file') ?? '';
+        commands.push(cmd);
+      } else if (tag === 'chara_hide' || tag === 'chara_hide_all' || tag === 'cl' || tag === 'freeimage') {
+        commands.push(VnScriptCompiler.makeCmd(commands.length, VnCommandType.CLEAR_SPRITES));
+      } else if (tag === 'bgm' || tag === 'playbgm' || tag === 'fadeinbgm' || tag === 'xchgbgm') {
+        const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.BGM);
+        cmd.asset = attrs.get('storage') ?? '';
+        commands.push(cmd);
+      } else if (tag === 'stopbgm' || tag === 'fadeoutbgm') {
+        commands.push(VnScriptCompiler.makeCmd(commands.length, VnCommandType.STOP_BGM));
+      } else if (tag === 'voice' || tag === 'playvoice' || tag === 'playse' || tag === 'se') {
+        const isVoice = tag === 'voice' || tag === 'playvoice';
+        const cmd = VnScriptCompiler.makeCmd(
+          commands.length,
+          isVoice ? VnCommandType.VOICE : VnCommandType.SE
+        );
+        cmd.asset = attrs.get('storage') ?? attrs.get('file') ?? '';
+        commands.push(cmd);
+      } else if (tag === 'quake' || tag === 'shake' || tag === 'flash' || tag === 'effect' || tag === 'fadeout') {
+        const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.EFFECT);
+        cmd.asset = tag === 'effect' ? (attrs.get('type') ?? 'flash') : tag;
+        commands.push(cmd);
+      } else if (tag === 'video' || tag === 'playvideo') {
+        const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.VIDEO);
+        cmd.asset = attrs.get('storage') ?? '';
+        commands.push(cmd);
+      } else if (tag === 'jump') {
+        const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.JUMP);
+        cmd.targetLabel = (attrs.get('target') ?? '').replace(/^\*/, '');
+        cmd.asset = attrs.get('storage') ?? '';
+        commands.push(cmd);
+      } else if (tag === 'call') {
+        const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.CALL);
+        cmd.targetLabel = (attrs.get('target') ?? '').replace(/^\*/, '');
+        cmd.asset = attrs.get('storage') ?? '';
+        commands.push(cmd);
+      } else if (tag === 'return') {
+        commands.push(VnScriptCompiler.makeCmd(commands.length, VnCommandType.RETURN));
+      } else if (tag === 'set' || tag === 'eval') {
+        const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.SET_VAR);
+        cmd.varName = attrs.get('var') ?? '';
+        cmd.varValue = attrs.get('value') ?? '';
+        commands.push(cmd);
+      } else if (tag === 'if') {
+        const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.IF_JUMP);
+        cmd.varName = attrs.get('var') ?? '';
+        cmd.varValue = attrs.get('eq') ?? '';
+        cmd.targetLabel = (attrs.get('target') ?? '').replace(/^\*/, '');
+        commands.push(cmd);
+      } else if (tag === 'unlock_achievement') {
+        const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.UNLOCK_ACHIEVEMENT);
+        cmd.asset = attrs.get('id') ?? '';
+        commands.push(cmd);
+      } else if (tag === 'end') {
+        commands.push(VnScriptCompiler.makeCmd(commands.length, VnCommandType.END));
       }
     };
 
@@ -100,80 +196,35 @@ export class VnScriptCompiler {
         continue;
       }
 
-      if (line.startsWith('[') && line.endsWith(']')) {
-        const inner = line.substring(1, line.length - 1).trim();
+      if (line.startsWith('@')) {
+        const inner = line.substring(1).trim();
         const spaceIdx = inner.indexOf(' ');
-        const tag = (spaceIdx >= 0 ? inner.substring(0, spaceIdx) : inner).toLowerCase();
-        const attrs = spaceIdx >= 0 ? VnScriptCompiler.parseTagAttrs(inner.substring(spaceIdx + 1)) : new Map<string, string>();
-
-        if (tag === 'choice' || tag === 'link') {
-          pendingChoices.push({
-            text: attrs.get('text') ?? '继续',
-            targetLabel: (attrs.get('target') ?? '').replace(/^\*/, ''),
-            conditionVar: attrs.get('cond') ?? ''
-          });
-          continue;
-        }
-        if (tag === 's') {
-          flushChoices();
-          continue;
-        }
-
-        flushChoices();
-        if (tag === 'bg' || tag === 'image') {
-          const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.BACKGROUND);
-          cmd.asset = attrs.get('storage') ?? '';
-          commands.push(cmd);
-        } else if (tag === 'chara_show' || tag === 'fg') {
-          const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.SPRITE);
-          cmd.speaker = attrs.get('name') ?? '';
-          cmd.slot = attrs.get('slot') ?? 'center';
-          cmd.asset = attrs.get('storage') ?? '';
-          commands.push(cmd);
-        } else if (tag === 'chara_hide_all' || tag === 'cl') {
-          commands.push(VnScriptCompiler.makeCmd(commands.length, VnCommandType.CLEAR_SPRITES));
-        } else if (tag === 'bgm' || tag === 'playbgm') {
-          const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.BGM);
-          cmd.asset = attrs.get('storage') ?? '';
-          commands.push(cmd);
-        } else if (tag === 'stopbgm') {
-          commands.push(VnScriptCompiler.makeCmd(commands.length, VnCommandType.STOP_BGM));
-        } else if (tag === 'voice' || tag === 'playse') {
-          const cmd = VnScriptCompiler.makeCmd(
-            commands.length,
-            tag === 'voice' ? VnCommandType.VOICE : VnCommandType.SE
-          );
-          cmd.asset = attrs.get('storage') ?? '';
-          commands.push(cmd);
-        } else if (tag === 'jump') {
-          const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.JUMP);
-          cmd.targetLabel = (attrs.get('target') ?? '').replace(/^\*/, '');
-          commands.push(cmd);
-        } else if (tag === 'set' || tag === 'eval') {
-          const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.SET_VAR);
-          cmd.varName = attrs.get('var') ?? '';
-          cmd.varValue = attrs.get('value') ?? '';
-          commands.push(cmd);
-        } else if (tag === 'if') {
-          const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.IF_JUMP);
-          cmd.varName = attrs.get('var') ?? '';
-          cmd.varValue = attrs.get('eq') ?? '';
-          cmd.targetLabel = (attrs.get('target') ?? '').replace(/^\*/, '');
-          commands.push(cmd);
-        } else if (tag === 'unlock_achievement') {
-          const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.UNLOCK_ACHIEVEMENT);
-          cmd.asset = attrs.get('id') ?? '';
-          commands.push(cmd);
-        } else if (tag === 'end') {
-          commands.push(VnScriptCompiler.makeCmd(commands.length, VnCommandType.END));
-        }
+        const tag = spaceIdx >= 0 ? inner.substring(0, spaceIdx) : inner;
+        const rest = spaceIdx >= 0 ? inner.substring(spaceIdx + 1) : '';
+        emitKagTag(tag, rest);
         continue;
       }
 
-      // Dialogue line: optional 【Speaker】「Text」[p] or plain narration
+      if (line.startsWith('[') && line.endsWith(']') && !line.includes('][') && !line.startsWith('[r]')) {
+        const inner = line.substring(1, line.length - 1).trim();
+        const spaceIdx = inner.indexOf(' ');
+        const tag = spaceIdx >= 0 ? inner.substring(0, spaceIdx) : inner;
+        const rest = spaceIdx >= 0 ? inner.substring(spaceIdx + 1) : '';
+        emitKagTag(tag, rest);
+        continue;
+      }
+
+      // Dialogue line: strip inline KAG control tags while converting [r] to newline
       flushChoices();
-      const cleaned = line.replace(/\[p\]|\[l\]|\[r\]/gi, '').trim();
-      const speakerMatch = /^【([^】]+)】(.*)$/.exec(cleaned);
+      const cleaned = line
+        .replace(/\[r\]/gi, '\n')
+        .replace(/\[ruby\s+[^\]]*\]/gi, '')
+        .replace(/\[p\]|\[l\]|\[cm\]|\[er\]|\[np\]/gi, '')
+        .trim();
+      if (cleaned.length === 0) {
+        continue;
+      }
+      const speakerMatch = /^【([^】]+)】(.*)$/s.exec(cleaned);
       const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.DIALOGUE);
       if (speakerMatch !== null) {
         cmd.speaker = speakerMatch[1].trim();
@@ -189,10 +240,12 @@ export class VnScriptCompiler {
     return commands;
   }
 
-  // Ren'Py (.rpy) script compiler
+  // Ren'Py (.rpy) script compiler (supports define Character, image aliases, hide, voice, sound, with effects, call/return)
   static compileRenPy(scriptText: string): VnScriptCommand[] {
     const commands: VnScriptCommand[] = [];
     const lines = scriptText.split(/\r?\n/);
+    const charDefs: Map<string, string> = new Map<string, string>();
+    const imageDefs: Map<string, string> = new Map<string, string>();
     let inMenu = false;
     let menuChoices: VnChoiceOption[] = [];
 
@@ -213,10 +266,23 @@ export class VnScriptCompiler {
         continue;
       }
 
+      // define e = Character("Eileen", ...)
+      const defChar = /^define\s+(\w+)\s*=\s*Character\s*\(\s*["']([^"']+)["']/.exec(line);
+      if (defChar !== null) {
+        charDefs.set(defChar[1], defChar[2]);
+        continue;
+      }
+
+      // image bg room = "images/bg_room.jpg"
+      const defImg = /^image\s+([\w\s-]+?)\s*=\s*["']([^"']+)["']/.exec(line);
+      if (defImg !== null) {
+        imageDefs.set(defImg[1].trim().replace(/\s+/g, ' '), defImg[2]);
+        continue;
+      }
+
       if (inMenu) {
         const choiceHeader = /^"([^"]+)"\s*:$/.exec(line);
         if (choiceHeader !== null) {
-          // Look ahead for jump statement on next non-empty line
           let target = '';
           if (i + 1 < lines.length) {
             const nextTrim = lines[i + 1].trim();
@@ -246,27 +312,71 @@ export class VnScriptCompiler {
         continue;
       }
 
-      const sceneM = /^scene\s+([\w-]+)/.exec(line);
+      const sceneM = /^scene\s+([\w\s-]+?)(?:\s+with\s+(\w+))?$/.exec(line);
       if (sceneM !== null) {
+        const key = sceneM[1].trim().replace(/\s+/g, ' ');
         const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.BACKGROUND);
-        cmd.asset = sceneM[1];
+        cmd.asset = imageDefs.get(key) ?? key.replace(/^bg\s+/i, '');
         commands.push(cmd);
+        commands.push(VnScriptCompiler.makeCmd(commands.length, VnCommandType.CLEAR_SPRITES));
+        if (sceneM[2] !== undefined) {
+          const fx = VnScriptCompiler.makeCmd(commands.length, VnCommandType.EFFECT);
+          fx.asset = sceneM[2].toLowerCase();
+          commands.push(fx);
+        }
         continue;
       }
 
-      const showM = /^show\s+([\w-]+)(?:\s+at\s+(left|center|right))?/.exec(line);
+      const showM = /^show\s+([\w-]+)(?:\s+([\w-]+))?(?:\s+at\s+(left|center|right))?(?:\s+with\s+(\w+))?/.exec(line);
       if (showM !== null) {
+        const fullKey = showM[2] !== undefined && showM[2] !== 'at' && showM[2] !== 'with'
+          ? `${showM[1]} ${showM[2]}`
+          : showM[1];
         const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.SPRITE);
-        cmd.asset = showM[1];
-        cmd.slot = showM[2] ?? 'center';
+        cmd.asset = imageDefs.get(fullKey) ?? imageDefs.get(showM[1]) ?? showM[1];
+        cmd.slot = showM[3] ?? 'center';
         commands.push(cmd);
         continue;
       }
 
-      const musicM = /^play\s+music\s+"([^"]+)"/.exec(line);
+      if (/^hide\s+\w+/.test(line)) {
+        commands.push(VnScriptCompiler.makeCmd(commands.length, VnCommandType.CLEAR_SPRITES));
+        continue;
+      }
+
+      const withM = /^with\s+(\w+)/.exec(line);
+      if (withM !== null) {
+        const fx = VnScriptCompiler.makeCmd(commands.length, VnCommandType.EFFECT);
+        fx.asset = withM[1].toLowerCase();
+        commands.push(fx);
+        continue;
+      }
+
+      const musicM = /^play\s+music\s+["']([^"']+)["']/.exec(line);
       if (musicM !== null) {
         const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.BGM);
         cmd.asset = musicM[1];
+        commands.push(cmd);
+        continue;
+      }
+
+      if (/^stop\s+music\b/.test(line)) {
+        commands.push(VnScriptCompiler.makeCmd(commands.length, VnCommandType.STOP_BGM));
+        continue;
+      }
+
+      const soundM = /^play\s+sound\s+["']([^"']+)["']/.exec(line);
+      if (soundM !== null) {
+        const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.SE);
+        cmd.asset = soundM[1];
+        commands.push(cmd);
+        continue;
+      }
+
+      const voiceM = /^voice\s+["']([^"']+)["']/.exec(line);
+      if (voiceM !== null) {
+        const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.VOICE);
+        cmd.asset = voiceM[1];
         commands.push(cmd);
         continue;
       }
@@ -275,6 +385,14 @@ export class VnScriptCompiler {
       if (jumpM !== null) {
         const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.JUMP);
         cmd.targetLabel = jumpM[1];
+        commands.push(cmd);
+        continue;
+      }
+
+      const callM = /^call\s+(\w+)/.exec(line);
+      if (callM !== null) {
+        const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.CALL);
+        cmd.targetLabel = callM[1];
         commands.push(cmd);
         continue;
       }
@@ -289,16 +407,15 @@ export class VnScriptCompiler {
       }
 
       if (line === 'return') {
-        commands.push(VnScriptCompiler.makeCmd(commands.length, VnCommandType.END));
+        commands.push(VnScriptCompiler.makeCmd(commands.length, VnCommandType.RETURN));
         continue;
       }
 
-      // Speaker "Dialogue" or "Narration"
       const spkM = /^([\w\u4e00-\u9fa5]+)\s+"([^"]+)"/.exec(line);
       if (spkM !== null) {
         const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.DIALOGUE);
-        cmd.speaker = spkM[1];
-        cmd.text = spkM[2];
+        cmd.speaker = charDefs.get(spkM[1]) ?? spkM[1];
+        cmd.text = spkM[2].replace(/\\n/g, '\n');
         commands.push(cmd);
         continue;
       }
@@ -306,7 +423,7 @@ export class VnScriptCompiler {
       const narM = /^"([^"]+)"/.exec(line);
       if (narM !== null) {
         const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.DIALOGUE);
-        cmd.text = narM[1];
+        cmd.text = narM[1].replace(/\\n/g, '\n');
         commands.push(cmd);
       }
     }
@@ -314,7 +431,7 @@ export class VnScriptCompiler {
     return commands;
   }
 
-  // ONScripter (0.txt) script compiler
+  // ONScripter (0.txt / nscript.dat) script compiler
   static compileOnscripter(scriptText: string): VnScriptCommand[] {
     const commands: VnScriptCommand[] = [];
     const lines = scriptText.split(/\r?\n/);
@@ -346,10 +463,31 @@ export class VnScriptCompiler {
         commands.push(cmd);
         continue;
       }
+      if (/^(cl\s+[alcr]|csp\b)/i.test(line)) {
+        commands.push(VnScriptCompiler.makeCmd(commands.length, VnCommandType.CLEAR_SPRITES));
+        continue;
+      }
       const bgmM = /^bgm\s+"([^"]+)"/i.exec(line);
       if (bgmM !== null) {
         const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.BGM);
         cmd.asset = bgmM[1];
+        commands.push(cmd);
+        continue;
+      }
+      if (/^bgmstop\b/i.test(line)) {
+        commands.push(VnScriptCompiler.makeCmd(commands.length, VnCommandType.STOP_BGM));
+        continue;
+      }
+      const dwaveM = /^dwave\s+\d+\s*,\s*"([^"]+)"/i.exec(line);
+      if (dwaveM !== null) {
+        const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.VOICE);
+        cmd.asset = dwaveM[1];
+        commands.push(cmd);
+        continue;
+      }
+      if (/^quake\b/i.test(line)) {
+        const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.EFFECT);
+        cmd.asset = 'quake';
         commands.push(cmd);
         continue;
       }
@@ -358,6 +496,17 @@ export class VnScriptCompiler {
         const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.JUMP);
         cmd.targetLabel = gotoM[1];
         commands.push(cmd);
+        continue;
+      }
+      const gosubM = /^gosub\s+\*(\w+)/i.exec(line);
+      if (gosubM !== null) {
+        const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.CALL);
+        cmd.targetLabel = gosubM[1];
+        commands.push(cmd);
+        continue;
+      }
+      if (line.toLowerCase() === 'return') {
+        commands.push(VnScriptCompiler.makeCmd(commands.length, VnCommandType.RETURN));
         continue;
       }
       if (line.toLowerCase().startsWith('select ')) {
@@ -375,7 +524,10 @@ export class VnScriptCompiler {
         commands.push(VnScriptCompiler.makeCmd(commands.length, VnCommandType.END));
         continue;
       }
-      // Dialogue line ending with \ or @
+      // Skip non-dialogue control lines
+      if (/^(print|wait|delay|mov|inc|dec|texton|textoff|setwindow|effect)\b/i.test(line)) {
+        continue;
+      }
       const text = line.replace(/[\\@]$/, '').trim();
       if (text.length > 0) {
         const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.DIALOGUE);
@@ -390,17 +542,21 @@ export class VnScriptCompiler {
 export class VnRuntimeVm {
   private commands: VnScriptCommand[] = [];
   private labelIndex: Map<string, number> = new Map<string, number>();
+  private callStack: VnCallFrame[] = [];
   private state: VnSceneState;
   private onAchievement?: (achId: string) => void;
+  private scriptLoader?: (storageName: string) => string | null;
 
-  constructor(appId: number, scriptName: string, scriptText: string, onAchievement?: (achId: string) => void) {
+  constructor(
+    appId: number,
+    scriptName: string,
+    scriptText: string,
+    onAchievement?: (achId: string) => void,
+    scriptLoader?: (storageName: string) => string | null
+  ) {
     this.onAchievement = onAchievement;
-    this.commands = VnScriptCompiler.compile(scriptText, scriptName);
-    for (let i = 0; i < this.commands.length; i++) {
-      if (this.commands[i].type === VnCommandType.LABEL) {
-        this.labelIndex.set(this.commands[i].targetLabel, i);
-      }
-    }
+    this.scriptLoader = scriptLoader;
+    this.loadCompiledScript(scriptName, scriptText);
     this.state = {
       appId: appId,
       scriptName: scriptName,
@@ -410,6 +566,10 @@ export class VnRuntimeVm {
       centerSprite: '',
       rightSprite: '',
       bgmAsset: '',
+      voiceAsset: '',
+      seAsset: '',
+      pendingEffect: '',
+      videoAsset: '',
       speaker: '',
       dialogueText: '',
       activeChoices: [],
@@ -417,6 +577,41 @@ export class VnRuntimeVm {
       backlog: [],
       finished: false
     };
+  }
+
+  private loadCompiledScript(scriptName: string, scriptText: string): void {
+    this.commands = VnScriptCompiler.compile(scriptText, scriptName);
+    this.labelIndex = new Map<string, number>();
+    for (let i = 0; i < this.commands.length; i++) {
+      if (this.commands[i].type === VnCommandType.LABEL) {
+        this.labelIndex.set(this.commands[i].targetLabel, i);
+      }
+    }
+  }
+
+  private switchScriptIfNeeded(storage: string, targetLabel: string): boolean {
+    if (storage.length > 0 && this.scriptLoader !== undefined) {
+      const nextText = this.scriptLoader(storage);
+      if (nextText !== null && nextText.trim().length > 0) {
+        this.state.scriptName = storage;
+        this.loadCompiledScript(storage, nextText);
+        if (targetLabel.length > 0) {
+          const idx = this.labelIndex.get(targetLabel);
+          this.state.commandIndex = idx !== undefined ? idx : 0;
+        } else {
+          this.state.commandIndex = 0;
+        }
+        return true;
+      }
+    }
+    if (targetLabel.length > 0) {
+      const idx = this.labelIndex.get(targetLabel);
+      if (idx !== undefined) {
+        this.state.commandIndex = idx;
+        return true;
+      }
+    }
+    return false;
   }
 
   getState(): VnSceneState {
@@ -427,14 +622,20 @@ export class VnRuntimeVm {
     return this.commands.length;
   }
 
-  // Advance until next interactive pause (Dialogue, Choice, or End)
+  // Advance until next interactive pause (Dialogue, Choice, Video, or End)
   step(): VnSceneState {
     if (this.state.finished || this.state.activeChoices.length > 0) {
       return this.state;
     }
 
+    // Clear one-shot triggers from previous line
+    this.state.voiceAsset = '';
+    this.state.seAsset = '';
+    this.state.pendingEffect = '';
+    this.state.videoAsset = '';
+
     let safetyGuard = 0;
-    while (this.state.commandIndex < this.commands.length && safetyGuard < 200) {
+    while (this.state.commandIndex < this.commands.length && safetyGuard < 300) {
       safetyGuard++;
       const cmd = this.commands[this.state.commandIndex];
       this.state.commandIndex++;
@@ -459,20 +660,42 @@ export class VnRuntimeVm {
         this.state.bgmAsset = cmd.asset;
       } else if (cmd.type === VnCommandType.STOP_BGM) {
         this.state.bgmAsset = '';
+      } else if (cmd.type === VnCommandType.VOICE) {
+        this.state.voiceAsset = cmd.asset;
+      } else if (cmd.type === VnCommandType.SE) {
+        this.state.seAsset = cmd.asset;
+      } else if (cmd.type === VnCommandType.EFFECT) {
+        this.state.pendingEffect = cmd.asset;
+      } else if (cmd.type === VnCommandType.VIDEO) {
+        this.state.videoAsset = cmd.asset;
+        return this.state;
       } else if (cmd.type === VnCommandType.SET_VAR) {
         this.state.variables[cmd.varName] = cmd.varValue;
       } else if (cmd.type === VnCommandType.JUMP) {
-        const target = this.labelIndex.get(cmd.targetLabel);
-        if (target !== undefined) {
-          this.state.commandIndex = target;
+        this.switchScriptIfNeeded(cmd.asset, cmd.targetLabel);
+      } else if (cmd.type === VnCommandType.CALL) {
+        this.callStack.push({
+          scriptName: this.state.scriptName,
+          commands: this.commands,
+          labelIndex: this.labelIndex,
+          returnIndex: this.state.commandIndex
+        });
+        this.switchScriptIfNeeded(cmd.asset, cmd.targetLabel);
+      } else if (cmd.type === VnCommandType.RETURN) {
+        if (this.callStack.length > 0) {
+          const frame = this.callStack.pop()!;
+          this.state.scriptName = frame.scriptName;
+          this.commands = frame.commands;
+          this.labelIndex = frame.labelIndex;
+          this.state.commandIndex = frame.returnIndex;
+        } else {
+          this.state.finished = true;
+          return this.state;
         }
       } else if (cmd.type === VnCommandType.IF_JUMP) {
         const actual = this.state.variables[cmd.varName] ?? '';
         if (actual === cmd.varValue) {
-          const target = this.labelIndex.get(cmd.targetLabel);
-          if (target !== undefined) {
-            this.state.commandIndex = target;
-          }
+          this.switchScriptIfNeeded(cmd.asset, cmd.targetLabel);
         }
       } else if (cmd.type === VnCommandType.UNLOCK_ACHIEVEMENT) {
         if (this.onAchievement !== undefined && cmd.asset.length > 0) {
@@ -488,10 +711,10 @@ export class VnRuntimeVm {
           commandIndex: cmd.index,
           speaker: cmd.speaker,
           text: cmd.text,
-          voiceAsset: ''
+          voiceAsset: this.state.voiceAsset
         };
         this.state.backlog.push(logEntry);
-        if (this.state.backlog.length > 120) {
+        if (this.state.backlog.length > 200) {
           this.state.backlog.shift();
         }
         return this.state;
@@ -525,6 +748,12 @@ export class VnRuntimeVm {
   }
 
   restoreSnapshot(snapshot: VnSceneState): VnSceneState {
+    if (snapshot.scriptName !== this.state.scriptName && this.scriptLoader !== undefined) {
+      const text = this.scriptLoader(snapshot.scriptName);
+      if (text !== null && text.trim().length > 0) {
+        this.loadCompiledScript(snapshot.scriptName, text);
+      }
+    }
     this.state = JSON.parse(JSON.stringify(snapshot)) as VnSceneState;
     return this.state;
   }
