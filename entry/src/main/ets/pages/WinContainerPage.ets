@@ -285,9 +285,19 @@ struct WinContainerPage {
               }
               .width('100%')
 
-              Text('Windows / Linux-Wine 全量容器宿主地址：')
-                .fontSize(12)
-                .fontColor('#9AA3C2')
+              Row({ space: 8 }) {
+                Text('Windows / Linux-Wine 宿主地址：')
+                  .fontSize(12)
+                  .fontColor('#9AA3C2')
+                  .layoutWeight(1)
+                this.optPill('USB 直连', this.cfg.wineHostUrl === 'http://127.0.0.1:8765', () => {
+                  this.cfg.wineHostUrl = 'http://127.0.0.1:8765';
+                })
+                this.optPill('局域网', this.cfg.wineHostUrl !== 'http://127.0.0.1:8765', () => {
+                  this.cfg.wineHostUrl = 'http://192.168.1.100:8765';
+                })
+              }
+              .width('100%')
               TextInput({ text: this.cfg.wineHostUrl, placeholder: 'http://192.168.1.50:8765' })
                 .height(40)
                 .fontSize(13)
