@@ -1,6 +1,6 @@
 {
-  "modelVersion": "7.0.0",
-  "description": "HarmonyGalSteam (HarmonyOS 7.0 / API 26.0.0 Edition)",
+  "modelVersion": "6.0.0",
+  "description": "HarmonyGalSteam (HarmonyOS 7.0 / API 26.0.1 Edition)",
   "dependencies": {},
   "devDependencies": {
     "@ohos/hypium": "1.0.21",

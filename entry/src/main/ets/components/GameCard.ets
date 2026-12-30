@@ -51,7 +51,6 @@ export struct GameCard {
 
   private cloudBadgeText(): string {
     if (this.game.cloudSyncStatus === 'synced') return '☁ 已同步';
-    if (this.game.cloudSyncStatus === 'failed') return '同步失败';
     if (this.game.cloudSyncStatus === 'conflict') return '⚠ 存档冲突';
     if (this.game.cloudSyncStatus === 'pending_upload') return '↑ 待上传';
     if (this.game.cloudSyncStatus === 'pending_download') return '↓ 云端可拉取';
@@ -106,10 +105,11 @@ export struct GameCard {
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
 
-        Text(`${this.game.developer} · AppID ${this.game.appId}`)
+        Text(`${this.game.developer} · #${this.game.appId}`)
           .fontSize(11)
           .fontColor('#9AA3C2')
           .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
 
         Row({ space: 8 }) {
           Text(this.game.installedOnPhone

@@ -19,7 +19,7 @@
    - 进入 `设置 → 系统 → 开发者选项`，打开 **USB 调试**，用数据线连接电脑并在手机上点击「信任此设备」。
 4. **配置自动调试签名**：
    - 在 DevEco Studio 打开 `File → Project Structure → Project → Signing Configs`。
-   - 勾选 **Automatically generate signature**，按提示登录华为开发者账号，IDE 会自动生成 `.p12`、`.cer`、`.p7b` 调试证书并写入 `build-profile.json5`。
+   - 勾选 **Automatically generate signature**，按提示登录华为开发者账号，IDE 会自动生成 `.p12`、`.cer`、`.p7b` 调试证书（DevEco Studio 5/6 写入 `build-profile.json5`，DevEco Studio 26.0.1 / HarmonyOS 7 写入 `.sign/sign-config.json5`，两者均已配置 `.gitignore` 防止私钥泄露）。
 5. **编译安装 `.hap`**：
    - 顶部工具栏目标设备选择你的纯血鸿蒙手机，点击绿色 ▶ **Run 'entry'** 按钮。
    - Hvigor 将先调用 CMake 编译 `arm64-v8a` 的 `libgalengine.so`，再编译 ArkTS 打包签名成 `entry-default-signed.hap` 并自动推送安装到手机。
@@ -34,14 +34,14 @@
    ```
 2. 在 App 内开启 `preferExternalSoPlugin` 并指定路径即可通过 `dlopen` 挂载。
 
-### 2. 如何测试 PC Companion 游戏列表？
+### 2. 如何使用 PC Companion 游玩 Key 社（Siglus）/ Unity Windows 作品？
 1. 在安装有 Steam 的 Windows 电脑上运行：
    ```bash
-   python companion/harmony_gal_companion.py --port 8765 --token YOUR_PAIRING_TOKEN
+   python companion/harmony_gal_companion.py --port 8765
    ```
 2. 确保手机与电脑处于同一 Wi-Fi 局域网（或 Tailscale/ZeroTier 组网）。
-3. 在鸿蒙 App「设置 → PC Companion」填入 `http://<电脑局域网IP>:8765` 和自设配对令牌，再点击「测试连接 Companion」。
-4. 此接口仅用于可信局域网测试。当前支持安装列表和示例剧本，尚未实现串流或完整转码。
+3. 在鸿蒙 App「设置 → PC Companion」填入 `http://<电脑局域网IP>:8765` 并点击「测试连接 Companion」。
+4. 连接成功后可拉取转码剧本包或桥接运行，同时存档依然由手机端 Steam Cloud 引擎双向同步。
 
 ### 3. Steam 扫码 / 登录网络提示超时怎么办？
 Steam `api.steampowered.com` 与 CM WebSocket (`wss://cmp1-*.steamserver.net:443`) 在部分直连网络可能波动，确保手机网络可正常访问 Steam 社区/WebAPI；如仅想先测试鸿蒙端引擎与存档功能，可在登录页底部点击 **「跳过登录 · 进入离线沙盒体验」** 立即游玩内置测试篇。

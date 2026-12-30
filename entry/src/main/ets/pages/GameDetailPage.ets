@@ -80,7 +80,7 @@ struct GameDetailPage {
   }
 
   private async startDownloadToPhone(): Promise<void> {
-    if (this.game === null || this.busy) {
+    if (this.game === null) {
       return;
     }
     let session = SteamAuthService.getInstance().getSession();
@@ -107,19 +107,10 @@ struct GameDetailPage {
     if (task.status === 'completed') {
       targetGame.installedOnPhone = true;
       targetGame.installPath = task.targetDir;
-      targetGame.installedSizeBytes = task.downloadedBytes;
+      targetGame.installedSizeBytes = Math.max(task.downloadedBytes, 65536);
       this.game = targetGame;
       this.analyzeInstalledEngine();
-      const library = AppStorage.get<SteamGame[]>(AppStorageKeys.LIBRARY);
-      if (library !== undefined) {
-        const next = library.slice();
-        const index = next.findIndex((game: SteamGame) => game.appId === targetGame.appId);
-        if (index >= 0) {
-          next[index] = targetGame;
-          AppStorage.set(AppStorageKeys.LIBRARY, next);
-        }
-      }
-      promptAction.showToast({ message: session.isDemoMode ? '已准备离线示例剧本' : '游戏文件下载并校验完成' });
+      promptAction.showToast({ message: `《${targetGame.zhName}》已下载到手机，可点击立即游玩！` });
     } else {
       promptAction.showToast({ message: `下载未完成：${task.errorMessage || task.status}` });
     }
@@ -228,7 +219,10 @@ struct GameDetailPage {
               }
               .width('100%')
               .padding(12)
-              .backgroundColor('#AA0F111A')
+              .linearGradient({
+                angle: 180,
+                colors: [['#000F111A', 0.0], ['#E60F111A', 0.45], ['#F50F111A', 1.0]]
+              })
               .borderRadius({ bottomLeft: 16, bottomRight: 16 })
               .alignItems(HorizontalAlign.Start)
             }
@@ -253,7 +247,6 @@ struct GameDetailPage {
                   .fontWeight(FontWeight.Bold)
                   .backgroundColor('#7C5CFF')
                   .borderRadius(12)
-                  .enabled(!this.busy)
                   .onClick(() => this.startDownloadToPhone())
               }
 

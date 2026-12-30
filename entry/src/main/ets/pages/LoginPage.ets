@@ -173,12 +173,13 @@ struct LoginPage {
             Column() {
               Text('📱')
                 .fontSize(48)
-              Text('安全无密登录 · 直连官方 Protobuf 认证')
+              Text('安全无密 · 直连 Steam Protobuf')
                 .fontSize(12)
-                .fontColor('#9AA3C2')
+                .fontColor('#B8C0DC')
                 .margin({ top: 8 })
+                .maxLines(1)
             }
-            .width(210)
+            .width(240)
             .height(210)
             .justifyContent(FlexAlign.Center)
             .backgroundColor('#131624')
@@ -208,6 +209,7 @@ struct LoginPage {
             .height(42)
             .backgroundColor('#111421')
             .fontColor('#FFFFFF')
+            .placeholderColor('#8A93B2')
             .borderRadius(10)
             .onChange((v: string) => {
               this.username = v;
@@ -218,6 +220,7 @@ struct LoginPage {
             .height(42)
             .backgroundColor('#111421')
             .fontColor('#FFFFFF')
+            .placeholderColor('#8A93B2')
             .borderRadius(10)
             .onChange((v: string) => {
               this.password = v;
@@ -235,6 +238,7 @@ struct LoginPage {
               .height(42)
               .backgroundColor('#111421')
               .fontColor('#FFFFFF')
+              .placeholderColor('#8A93B2')
               .borderRadius(10)
               .onChange((v: string) => {
                 this.guardCode = v;

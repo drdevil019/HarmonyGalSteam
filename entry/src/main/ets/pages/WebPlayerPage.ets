@@ -3,8 +3,6 @@
 import { promptAction, router, window } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
 import { webview } from '@kit.ArkWeb';
-import { AppStorageKeys } from '../common/Constants';
-import { RuntimePreferences } from '../model/GalgameModels';
 import { SteamGame } from '../model/SteamModels';
 import { VIRTUAL_GAME_ORIGIN, WebRuntimeBridge } from '../runtime/WebRuntimeBridge';
 import { SteamAuthService } from '../steam/SteamAuthService';
@@ -21,8 +19,6 @@ struct WebPlayerPage {
   private webController: webview.WebviewController = new webview.WebviewController();
   private bridge: WebRuntimeBridge | null = null;
 
-  @StorageLink(AppStorageKeys.RUNTIME_PREFS) prefs: RuntimePreferences | null = null;
-  @State syncing: boolean = false;
   @State game: SteamGame | null = null;
   @State launchUrl: string | Resource = $rawfile('sample_vn/9999002/index.html');
   @State toolbarExpanded: boolean = true;
@@ -44,8 +40,7 @@ struct WebPlayerPage {
         SteamAuthService.getInstance().getSession(),
         (msg: string) => {
           promptAction.showToast({ message: msg });
-        },
-        this.game.cloudEnabled && (this.prefs?.autoCloudSyncOnSave ?? true)
+        }
       );
 
       if (this.game.installPath.startsWith('rawfile://') || this.game.appId === 9999002) {
@@ -66,7 +61,7 @@ struct WebPlayerPage {
       const ctx = getContext(this) as common.UIAbilityContext;
       window.getLastWindow(ctx).then((win: window.Window) => {
         win.setPreferredOrientation(
-          landscape ? window.Orientation.AUTO_ROTATION_LANDSCAPE : window.Orientation.AUTO_ROTATION_UNSPECIFIED
+          landscape ? window.Orientation.AUTO_ROTATION_LANDSCAPE : window.Orientation.PORTRAIT
         ).catch(() => {});
         win.setWindowSystemBarEnable(landscape ? [] : ['status', 'navigation']).catch(() => {});
       }).catch(() => {});
@@ -84,24 +79,12 @@ struct WebPlayerPage {
       promptAction.showToast({ message: '未登录 Steam 账号，仅本地保存' });
       return;
     }
-    if (this.syncing) return;
-    this.syncing = true;
-    try {
-      const cloud = SteamCloudSyncService.getInstance();
-      const plan = await cloud.planSync(session, this.game.appId, this.game.ufsRules);
-      const res = await cloud.executeSyncPlan(session, plan);
-      if (res.conflictCount > 0) {
-        promptAction.showToast({ message: '请先到云存档页处理冲突' });
-      } else if (res.errors.length > 0) {
-        promptAction.showToast({ message: `有 ${res.errors.length} 个文件同步失败` });
-      } else {
-        promptAction.showToast({ message: `同步完成：↓${res.downloadedCount} ↑${res.uploadedCount}` });
-      }
-    } catch (_err) {
-      promptAction.showToast({ message: '同步失败，请在云存档页重新扫描' });
-    } finally {
-      this.syncing = false;
-    }
+    const cloud = SteamCloudSyncService.getInstance();
+    const plan = await cloud.planSync(session, this.game.appId, this.game.ufsRules);
+    const res = await cloud.executeSyncPlan(session, plan);
+    promptAction.showToast({
+      message: `云同步完成：↓${res.downloadedCount} ↑${res.uploadedCount}`
+    });
   }
 
   build() {
@@ -109,7 +92,7 @@ struct WebPlayerPage {
       Web({ src: this.launchUrl, controller: this.webController })
         .javaScriptAccess(true)
         .domStorageAccess(true)
-        .fileAccess(false)
+        .fileAccess(true)
         .mediaPlayGestureAccess(false)
         .onControllerAttached(() => {
           if (this.bridge !== null) {
@@ -133,7 +116,6 @@ struct WebPlayerPage {
             .fontSize(11)
             .backgroundColor('#CC23A872')
             .fontColor('#FFFFFF')
-            .enabled(!this.syncing)
             .onClick(() => this.triggerManualCloudSync())
 
           Button(this.isLandscape ? '竖屏' : '横屏')

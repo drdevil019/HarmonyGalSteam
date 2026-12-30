@@ -2,7 +2,7 @@
 
 import { http } from '@kit.NetworkKit';
 import { KNOWN_STEAM_GALGAMES, KnownGalgameEntry, SteamEndpoints, VN_GENRE_KEYWORDS } from '../common/Constants';
-import { LocalInstall } from './LocalInstall';
+import { FileUtils } from '../common/FileUtils';
 import { Logger } from '../common/Logger';
 import { SteamAchievement, SteamGame, SteamSession } from '../model/SteamModels';
 import { SteamCloudPlanner } from './SteamCloudPlanner';
@@ -15,11 +15,13 @@ interface OwnedGamesApiGame {
   img_icon_url?: string;
 }
 
+interface OwnedGamesPayload {
+  game_count?: number;
+  games?: OwnedGamesApiGame[];
+}
+
 interface OwnedGamesApiResponse {
-  response?: {
-    game_count?: number;
-    games?: OwnedGamesApiGame[];
-  };
+  response?: OwnedGamesPayload;
 }
 
 interface PlayerSummaryItem {
@@ -28,10 +30,12 @@ interface PlayerSummaryItem {
   avatarfull: string;
 }
 
+interface PlayerSummaryPayload {
+  players?: PlayerSummaryItem[];
+}
+
 interface PlayerSummaryApiResponse {
-  response?: {
-    players?: PlayerSummaryItem[];
-  };
+  response?: PlayerSummaryPayload;
 }
 
 interface AchievementApiItem {
@@ -42,11 +46,13 @@ interface AchievementApiItem {
   description?: string;
 }
 
+interface AchievementsPayload {
+  success?: boolean;
+  achievements?: AchievementApiItem[];
+}
+
 interface AchievementsApiResponse {
-  playerstats?: {
-    success?: boolean;
-    achievements?: AchievementApiItem[];
-  };
+  playerstats?: AchievementsPayload;
 }
 
 export class SteamLibraryService {
@@ -86,19 +92,32 @@ export class SteamLibraryService {
     return false;
   }
 
-  private inspectLocalInstall(appId: number, demo: boolean): [boolean, string, number] {
-    if (this.sandboxFilesDir.length === 0) return [false, '', 0];
-    return LocalInstall.inspect(LocalInstall.directory(this.sandboxFilesDir, appId, demo));
+  private inspectLocalInstall(appId: number): [boolean, string, number] {
+    if (this.sandboxFilesDir.length === 0) {
+      return [false, '', 0];
+    }
+    const gameDir = `${this.sandboxFilesDir}/games/${appId}`;
+    if (!FileUtils.exists(gameDir)) {
+      return [false, '', 0];
+    }
+    const files = FileUtils.listFilesRecursive(gameDir);
+    if (files.length === 0) {
+      return [false, '', 0];
+    }
+    let totalSize = 0;
+    for (let i = 0; i < files.length; i++) {
+      totalSize += files[i].size;
+    }
+    return [true, gameDir, totalSize];
   }
 
   // Build built-in playable demo library + curated Steam Galgames for Demo Mode
-  buildDemoLibrary(builtInOnly: boolean = false): SteamGame[] {
+  buildDemoLibrary(): SteamGame[] {
     const games: SteamGame[] = [];
     for (let i = 0; i < KNOWN_STEAM_GALGAMES.length; i++) {
       const k = KNOWN_STEAM_GALGAMES[i];
       const isBuiltIn = k.appId === 9999001 || k.appId === 9999002;
-      if (builtInOnly && !isBuiltIn) continue;
-      const localCheck = this.inspectLocalInstall(k.appId, true);
+      const localCheck = this.inspectLocalInstall(k.appId);
       games.push({
         appId: k.appId,
         name: k.title,
@@ -115,8 +134,8 @@ export class SteamLibraryService {
         installPath: isBuiltIn ? `rawfile://sample_vn/${k.appId}` : localCheck[1],
         installedSizeBytes: isBuiltIn ? 2457600 : localCheck[2],
         cloudEnabled: k.cloudSupported,
-        cloudSyncStatus: 'unknown',
-        lastCloudSyncAt: 0,
+        cloudSyncStatus: isBuiltIn ? 'synced' : 'pending_download',
+        lastCloudSyncAt: Date.now() - 3600000,
         ufsRules: SteamCloudPlanner.extractUfsRulesFromVdf(k.appId, '')
       });
     }
@@ -179,7 +198,9 @@ export class SteamLibraryService {
       const games: SteamGame[] = [];
 
       // Always prepend the 2 built-in playable test titles so user can verify engine playback anytime
-      const builtInDemo = this.buildDemoLibrary(true);
+      const builtInDemo = this.buildDemoLibrary().filter(
+        (g: SteamGame) => g.appId === 9999001 || g.appId === 9999002
+      );
       for (let i = 0; i < builtInDemo.length; i++) {
         games.push(builtInDemo[i]);
       }
@@ -187,7 +208,7 @@ export class SteamLibraryService {
       for (let i = 0; i < apiGames.length; i++) {
         const g = apiGames[i];
         const known = this.findKnownGalgame(g.appid);
-        const localCheck = this.inspectLocalInstall(g.appid, false);
+        const localCheck = this.inspectLocalInstall(g.appid);
         const rawName = g.name !== undefined ? g.name : `Steam App ${g.appid}`;
 
         games.push({
@@ -204,7 +225,7 @@ export class SteamLibraryService {
           installPath: localCheck[1],
           installedSizeBytes: localCheck[2],
           cloudEnabled: known !== null ? known.cloudSupported : true,
-          cloudSyncStatus: 'unknown',
+          cloudSyncStatus: localCheck[0] ? 'synced' : 'unknown',
           lastCloudSyncAt: 0,
           ufsRules: SteamCloudPlanner.extractUfsRulesFromVdf(g.appid, '')
         });

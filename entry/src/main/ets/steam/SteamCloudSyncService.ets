@@ -6,7 +6,7 @@ import { http } from '@kit.NetworkKit';
 import { SteamEndpoints, SteamUfsRoot } from '../common/Constants';
 import { FileUtils } from '../common/FileUtils';
 import { Logger } from '../common/Logger';
-import { Base64Codec, HexCodec, ProtobufWriter } from '../common/ProtobufCodec';
+import { Base64Codec, HexCodec, ProtobufReader, ProtobufWriter } from '../common/ProtobufCodec';
 import {
   CloudConflict,
   CloudFileMeta,
@@ -17,16 +17,25 @@ import {
   UfsSaveRule
 } from '../model/SteamModels';
 import { SteamCloudPlanner, SyncBaselineRecord } from './SteamCloudPlanner';
-import { SteamCloudProtocol } from './SteamCloudProtocol';
+
+interface UploadHttpHeader {
+  name: string;
+  value: string;
+}
+
+interface BeginUploadInstruction {
+  ugcid: string;
+  timestamp: number;
+  urlHost: string;
+  urlPath: string;
+  useHttps: boolean;
+  headers: UploadHttpHeader[];
+  blockUpload: boolean;
+}
 
 export class SteamCloudSyncService {
   private static instance: SteamCloudSyncService | null = null;
   private sandboxFilesDir: string = '';
-  private activeSyncs: Set<number> = new Set<number>();
-
-  private base(account: string): string {
-    return SteamCloudPlanner.accountBase(this.sandboxFilesDir, account);
-  }
 
   static getInstance(): SteamCloudSyncService {
     if (SteamCloudSyncService.instance === null) {
@@ -39,32 +48,30 @@ export class SteamCloudSyncService {
     this.sandboxFilesDir = filesDir;
   }
 
-  private getBaselinePath(appId: number, account: string): string {
-    return `${this.base(account)}/saves/${appId}/.harmonygal_sync_baseline.json`;
+  private getBaselinePath(appId: number): string {
+    return `${this.sandboxFilesDir}/saves/${appId}/.harmonygal_sync_baseline.json`;
   }
 
-  private loadBaseline(appId: number, account: string): Map<string, SyncBaselineRecord> {
+  private loadBaseline(appId: number): Map<string, SyncBaselineRecord> {
     const map = new Map<string, SyncBaselineRecord>();
-    const path = this.getBaselinePath(appId, account);
+    const path = this.getBaselinePath(appId);
     if (!FileUtils.exists(path)) {
       return map;
     }
     try {
       const records: SyncBaselineRecord[] = JSON.parse(FileUtils.readText(path)) as SyncBaselineRecord[];
       for (let i = 0; i < records.length; i++) {
-        if (!/^[0-9a-f]{40}$/i.test(records[i].sha1Hex)) continue;
-        map.set(SteamCloudPlanner.filenameKey(records[i].cloudFilename), records[i]);
+        map.set(records[i].cloudFilename.toLowerCase(), records[i]);
       }
     } catch (err) {
-      map.clear();
       Logger.warn('SteamCloud', `Corrupted baseline ignored for ${appId}: ${String(err)}`);
     }
     return map;
   }
 
-  private saveBaseline(appId: number, account: string, baseline: Map<string, SyncBaselineRecord>): void {
+  private saveBaseline(appId: number, baseline: Map<string, SyncBaselineRecord>): void {
     const list: SyncBaselineRecord[] = Array.from(baseline.values());
-    FileUtils.writeTextAtomic(this.getBaselinePath(appId, account), JSON.stringify(list, null, 2));
+    FileUtils.writeTextAtomic(this.getBaselinePath(appId), JSON.stringify(list, null, 2));
   }
 
   private async callCloudProtobuf(
@@ -102,46 +109,88 @@ export class SteamCloudSyncService {
 
   // Enumerate all Steam Cloud files for an AppID
   async enumerateCloudFiles(session: SteamSession, appId: number): Promise<CloudFileMeta[]> {
-    if (SteamCloudPlanner.accountKey(session, appId) === 'demo') {
+    if (session.isDemoMode) {
       return this.loadDemoCloudRegistry(appId);
     }
 
+    const reqWriter = new ProtobufWriter();
+    reqWriter.writeUint32(1, appId);
+    reqWriter.writeBool(2, true);   // extended_details
+    reqWriter.writeUint32(3, 500);  // count
+    reqWriter.writeUint32(4, 0);    // start_index
+
+    const respBytes = await this.callCloudProtobuf(
+      SteamEndpoints.CLOUD_ENUMERATE_FILES,
+      session.accessToken,
+      reqWriter.finish(),
+      true
+    );
+    const fields = new ProtobufReader(respBytes).readAllFields();
+    const fileFields = ProtobufReader.findAll(fields, 1); // repeated CCloud_UserFile files = 1
     const files: CloudFileMeta[] = [];
-    const seen = new Set<string>();
-    let total = -1;
-    do {
-      const payload = new ProtobufWriter().writeUint32(1, appId).writeBool(2, true)
-        .writeUint32(3, 500).writeUint32(4, files.length).finish();
-      const response = await this.callCloudProtobuf(
-        SteamEndpoints.CLOUD_ENUMERATE_FILES, session.accessToken, payload, true
-      );
-      const page = SteamCloudProtocol.parsePage(appId, response);
-      if ((total >= 0 && page.total !== total) || files.length + page.files.length > page.total ||
-        (page.files.length === 0 && files.length < page.total)) {
-        throw new Error('Cloud listing changed or incomplete. Scan again.');
-      }
-      total = page.total;
-      for (let i = 0; i < page.files.length; i++) {
-        const file = page.files[i];
-        const key = SteamCloudPlanner.filenameKey(file.filename);
-        if (seen.has(key)) throw new Error('Duplicate file in cloud listing');
-        seen.add(key);
-        files.push(file);
-      }
-    } while (files.length < total);
+
+    for (let i = 0; i < fileFields.length; i++) {
+      const ff = new ProtobufReader(fileFields[i].asBytes()).readAllFields();
+      const rawFilename = ProtobufReader.findFirst(ff, 3)?.asString() ?? '';
+      const fileSize = ProtobufReader.findFirst(ff, 4)?.asNumber() ?? 0;
+      const timestamp = ProtobufReader.findFirst(ff, 5)?.asNumber() ?? 0;
+      const shaBytes = ProtobufReader.findFirst(ff, 7)?.asBytes() ?? new Uint8Array(0);
+      const url = ProtobufReader.findFirst(ff, 9)?.asString() ?? '';
+      const persisted = ProtobufReader.findFirst(ff, 11)?.asBool() ?? true;
+
+      const parsedUrl = this.splitUrl(url);
+      files.push({
+        appId: appId,
+        filename: rawFilename,
+        rootName: this.inferRootFromCloudName(rawFilename),
+        relativePath: this.stripRootPrefix(rawFilename),
+        size: fileSize,
+        timestampSec: timestamp,
+        sha1Hex: HexCodec.encode(shaBytes),
+        urlHost: parsedUrl[0],
+        urlPath: parsedUrl[1],
+        persisted: persisted
+      });
+    }
     return files;
   }
 
+  private splitUrl(url: string): [string, string] {
+    if (url.length === 0) {
+      return ['', ''];
+    }
+    const clean = url.replace(/^https?:\/\//i, '');
+    const slash = clean.indexOf('/');
+    if (slash < 0) {
+      return [clean, '/'];
+    }
+    return [clean.substring(0, slash), clean.substring(slash)];
+  }
+
+  private inferRootFromCloudName(filename: string): string {
+    const match = /^%([^%]+)%[\\/]/.exec(filename);
+    if (match !== null) {
+      return match[1];
+    }
+    return 'GameInstall';
+  }
+
+  private stripRootPrefix(filename: string): string {
+    return filename.replace(/^%[^%]+%[\\/]/, '').replace(/\\/g, '/');
+  }
+
   // Scan local HarmonyOS sandbox save directories for an AppID
-  async scanLocalSaves(appId: number, rules: UfsSaveRule[], account: string = 'demo'): Promise<LocalSaveSnapshot[]> {
-    const baseSaveDir = `${this.base(account)}/saves/${appId}`;
+  async scanLocalSaves(appId: number, rules: UfsSaveRule[]): Promise<LocalSaveSnapshot[]> {
+    const baseSaveDir = `${this.sandboxFilesDir}/saves/${appId}`;
     FileUtils.ensureDir(baseSaveDir);
 
     const snapshots: LocalSaveSnapshot[] = [];
+    const seen = new Set<string>();
+
     const allFiles = FileUtils.listFilesRecursive(baseSaveDir);
     for (let i = 0; i < allFiles.length; i++) {
       const f = allFiles[i];
-      if (f.relativePath.startsWith('.harmonygal_') || /\.phone_backup_\d+$|\.tmp_\d+(_\d+)?$/.test(f.relativePath)) {
+      if (f.relativePath.startsWith('.harmonygal_')) {
         continue;
       }
       const slash = f.relativePath.indexOf('/');
@@ -157,13 +206,15 @@ export class SteamCloudSyncService {
         }
       }
 
-      const rootName = matchedRule !== null ? matchedRule.root : SteamUfsRoot.fromSandboxSubdir(rootDir);
-      if (SteamUfsRoot.toSandboxSubdir(rootName) === 'default_root' && rootName.toLowerCase() !== 'default') {
-        throw new Error('Unsupported UFS root');
-      }
+      const rootName = matchedRule !== null ? matchedRule.root : 'GameInstall';
       const cloudFilename = rootName.toLowerCase() === 'gameinstall'
         ? innerRel
         : `%${rootName}%/${innerRel}`;
+
+      if (seen.has(cloudFilename.toLowerCase())) {
+        continue;
+      }
+      seen.add(cloudFilename.toLowerCase());
 
       const sha1 = await FileUtils.computeFileSha1Hex(f.absolutePath);
       snapshots.push({
@@ -180,12 +231,9 @@ export class SteamCloudSyncService {
   }
 
   // Create an immutable local safety snapshot before overwriting or resolving conflicts
-  createLocalBackupSnapshot(appId: number, account: string = 'demo'): string {
-    const saveDir = `${this.base(account)}/saves/${appId}`;
-    let stamp = Date.now();
-    const parent = `${this.base(account)}/snapshots/${appId}`;
-    while (FileUtils.exists(`${parent}/${stamp}`)) stamp++;
-    const snapDir = `${parent}/${stamp}`;
+  createLocalBackupSnapshot(appId: number): string {
+    const saveDir = `${this.sandboxFilesDir}/saves/${appId}`;
+    const snapDir = `${this.sandboxFilesDir}/snapshots/${appId}/${Date.now()}`;
     FileUtils.ensureDir(snapDir);
 
     const files = FileUtils.listFilesRecursive(saveDir);
@@ -202,13 +250,10 @@ export class SteamCloudSyncService {
 
   // Compute 3-way sync plan (without modifying any files yet)
   async planSync(session: SteamSession, appId: number, rules: UfsSaveRule[]): Promise<CloudSyncPlan> {
-    const account = SteamCloudPlanner.accountKey(session, appId);
-    const localFiles = await this.scanLocalSaves(appId, rules, account);
+    const localFiles = await this.scanLocalSaves(appId, rules);
     const remoteFiles = await this.enumerateCloudFiles(session, appId);
-    const baseline = this.loadBaseline(appId, account);
-    const plan = SteamCloudPlanner.buildSyncPlan(appId, localFiles, remoteFiles, baseline);
-    plan.accountKey = account;
-    return plan;
+    const baseline = this.loadBaseline(appId);
+    return SteamCloudPlanner.buildSyncPlan(appId, localFiles, remoteFiles, baseline);
   }
 
   // Execute sync plan (downloads, uploads, and resolved conflicts)
@@ -216,19 +261,6 @@ export class SteamCloudSyncService {
     session: SteamSession,
     plan: CloudSyncPlan,
     resolvedConflicts: CloudConflict[] = []
-  ): Promise<CloudSyncResult> {
-    if (plan.accountKey !== SteamCloudPlanner.accountKey(session, plan.appId)) throw new Error('账号已变更，请重新扫描');
-    if (this.activeSyncs.has(plan.appId)) throw new Error('该游戏正在同步中');
-    this.activeSyncs.add(plan.appId);
-    try {
-      return await this.applyPlan(session, plan, resolvedConflicts);
-    } finally {
-      this.activeSyncs.delete(plan.appId);
-    }
-  }
-
-  private async applyPlan(
-    session: SteamSession, plan: CloudSyncPlan, resolvedConflicts: CloudConflict[]
   ): Promise<CloudSyncResult> {
     const result: CloudSyncResult = {
       appId: plan.appId,
@@ -240,65 +272,29 @@ export class SteamCloudSyncService {
       errors: []
     };
 
-    const baseline = this.loadBaseline(plan.appId, plan.accountKey);
-    const downloadQueue = plan.toDownload.slice();
-    const uploadQueue = plan.toUpload.slice();
-    const resolutions = new Map<string, string>();
-    for (let i = 0; i < resolvedConflicts.length; i++) {
-      resolutions.set(resolvedConflicts[i].cloudFilename, resolvedConflicts[i].resolution);
+    const baseline = this.loadBaseline(plan.appId);
+    const hasChanges = plan.toDownload.length > 0 || plan.toUpload.length > 0 || resolvedConflicts.length > 0;
+    if (hasChanges) {
+      result.backupSnapshotDir = this.createLocalBackupSnapshot(plan.appId);
     }
-    const keepBoth: LocalSaveSnapshot[] = [];
-    for (let i = 0; i < plan.conflicts.length; i++) {
-      const c = plan.conflicts[i];
-      const choice = resolutions.get(c.cloudFilename);
-      if (choice === 'use_local') {
+
+    // Apply conflict resolutions into download/upload queues
+    const downloadQueue: CloudFileMeta[] = plan.toDownload.slice();
+    const uploadQueue: LocalSaveSnapshot[] = plan.toUpload.slice();
+
+    for (let i = 0; i < resolvedConflicts.length; i++) {
+      const c = resolvedConflicts[i];
+      if (c.resolution === 'use_cloud') {
+        downloadQueue.push(c.remoteFile);
+      } else if (c.resolution === 'use_local') {
         uploadQueue.push(c.localFile);
-      } else if (choice === 'use_cloud' || choice === 'keep_both') {
-        if (choice === 'keep_both') keepBoth.push(c.localFile);
+      } else if (c.resolution === 'keep_both') {
+        // Rename local file with conflict suffix before pulling cloud version
+        const dupPath = `${c.localFile.absolutePath}.phone_backup_${Date.now()}`;
+        FileUtils.writeBytesAtomic(dupPath, FileUtils.readBytes(c.localFile.absolutePath));
         downloadQueue.push(c.remoteFile);
       } else {
         result.conflictCount++;
-      }
-    }
-    if (result.conflictCount > 0) return result;
-
-    const locals = new Map<string, LocalSaveSnapshot>();
-    for (let i = 0; i < plan.localFiles.length; i++) {
-      const file = plan.localFiles[i];
-      locals.set(SteamCloudPlanner.filenameKey(file.cloudFilename), file);
-    }
-    if (uploadQueue.length > 0) {
-      // A conflict dialog may have stayed open while another PC wrote a save.
-      const latest = await this.enumerateCloudFiles(session, plan.appId);
-      const before = new Map<string, string>();
-      const now = new Map<string, string>();
-      plan.remoteFiles.forEach((f: CloudFileMeta) => before.set(SteamCloudPlanner.filenameKey(f.filename), f.sha1Hex));
-      latest.forEach((f: CloudFileMeta) => now.set(SteamCloudPlanner.filenameKey(f.filename), f.sha1Hex));
-      for (let i = 0; i < uploadQueue.length; i++) {
-        const key = SteamCloudPlanner.filenameKey(uploadQueue[i].cloudFilename);
-        if (before.get(key) !== now.get(key)) {
-          throw new Error('云端存档已变化，请重新扫描');
-        }
-      }
-    }
-    if (downloadQueue.length > 0 || uploadQueue.length > 0) {
-      result.backupSnapshotDir = this.createLocalBackupSnapshot(plan.appId, plan.accountKey);
-    }
-    for (let i = 0; i < keepBoth.length; i++) {
-      const path = keepBoth[i].absolutePath;
-      FileUtils.writeBytesAtomic(`${path}.phone_backup_${Date.now()}`, FileUtils.readBytes(path));
-    }
-    // Initial equality must establish a baseline, otherwise the next one-sided
-    // edit would look like a conflict even after a successful sync.
-    let dirty = false;
-    for (let i = 0; i < plan.matchingFiles.length; i++) {
-      const file = plan.matchingFiles[i];
-      const key = SteamCloudPlanner.filenameKey(file.cloudFilename);
-      if (baseline.get(key)?.sha1Hex !== file.sha1Hex) {
-        baseline.set(key, {
-          cloudFilename: file.cloudFilename, sha1Hex: file.sha1Hex, syncedAtSec: Math.floor(Date.now() / 1000)
-        });
-        dirty = true;
       }
     }
 
@@ -306,9 +302,8 @@ export class SteamCloudSyncService {
     for (let i = 0; i < downloadQueue.length; i++) {
       const remote = downloadQueue[i];
       try {
-        const key = SteamCloudPlanner.filenameKey(remote.filename);
-        await this.downloadSingleCloudFile(session, remote, locals.get(key));
-        baseline.set(key, {
+        await this.downloadSingleCloudFile(session, remote);
+        baseline.set(remote.filename.toLowerCase(), {
           cloudFilename: remote.filename,
           sha1Hex: remote.sha1Hex,
           syncedAtSec: Math.floor(Date.now() / 1000)
@@ -324,7 +319,7 @@ export class SteamCloudSyncService {
       const local = uploadQueue[i];
       try {
         await this.uploadSingleSaveFile(session, plan.appId, local);
-        baseline.set(SteamCloudPlanner.filenameKey(local.cloudFilename), {
+        baseline.set(local.cloudFilename.toLowerCase(), {
           cloudFilename: local.cloudFilename,
           sha1Hex: local.sha1Hex,
           syncedAtSec: Math.floor(Date.now() / 1000)
@@ -335,9 +330,7 @@ export class SteamCloudSyncService {
       }
     }
 
-    if (dirty || result.uploadedCount > 0 || result.downloadedCount > 0) {
-      this.saveBaseline(plan.appId, plan.accountKey, baseline);
-    }
+    this.saveBaseline(plan.appId, baseline);
     result.completedAt = Date.now();
     Logger.info(
       'SteamCloud',
@@ -346,102 +339,160 @@ export class SteamCloudSyncService {
     return result;
   }
 
-  private demoPath(appId: number, root: string, relative: string): string {
-    return SteamCloudPlanner.mapCloudPathToHarmonySandbox(
-      `${this.sandboxFilesDir}/demo_steam_cloud`, appId, root, relative
+  private async downloadSingleCloudFile(session: SteamSession, remote: CloudFileMeta): Promise<void> {
+    const destPath = SteamCloudPlanner.mapCloudPathToHarmonySandbox(
+      this.sandboxFilesDir,
+      remote.appId,
+      remote.rootName,
+      remote.relativePath
     );
-  }
 
-  private async downloadSingleCloudFile(
-    session: SteamSession, remote: CloudFileMeta, expected: LocalSaveSnapshot | undefined
-  ): Promise<void> {
-    const mapped = SteamCloudPlanner.mapCloudPathToHarmonySandbox(
-      this.base(SteamCloudPlanner.accountKey(session, remote.appId)), remote.appId, remote.rootName, remote.relativePath
+    if (session.isDemoMode) {
+      const demoCloudPath = `${this.sandboxFilesDir}/demo_steam_cloud/${remote.appId}/${remote.relativePath}`;
+      if (FileUtils.exists(demoCloudPath)) {
+        FileUtils.writeBytesAtomic(destPath, FileUtils.readBytes(demoCloudPath));
+      }
+      return;
+    }
+
+    // Request pre-authenticated download URL via ICloudService/ClientFileDownload
+    const reqWriter = new ProtobufWriter();
+    reqWriter.writeUint32(1, remote.appId);
+    reqWriter.writeString(2, remote.filename);
+    reqWriter.writeUint32(3, 1); // realm = SteamGlobal
+
+    const respBytes = await this.callCloudProtobuf(
+      SteamEndpoints.CLOUD_CLIENT_DOWNLOAD,
+      session.accessToken,
+      reqWriter.finish(),
+      false
     );
-    const dest = expected !== undefined ? expected.absolutePath : mapped;
-    let bytes: Uint8Array;
-    if (SteamCloudPlanner.accountKey(session, remote.appId) === 'demo') {
-      const path = this.demoPath(remote.appId, remote.rootName, remote.relativePath);
-      // Legacy demo files predate per-root directories. Validate before restoring.
-      const oldPath = `${this.sandboxFilesDir}/demo_steam_cloud/${remote.appId}/${remote.relativePath}`;
-      bytes = FileUtils.readBytes(FileUtils.exists(path) ? path : oldPath);
-    } else {
-      bytes = await this.fetchCloudContent(session, remote);
-    }
-    if (bytes.length !== remote.size || await FileUtils.computeSha1Hex(bytes) !== remote.sha1Hex) {
-      throw new Error('云端存档大小或校验值不匹配，已保留本地文件');
-    }
-    if (expected === undefined ? FileUtils.exists(dest) :
-      !FileUtils.exists(dest) || await FileUtils.computeFileSha1Hex(dest) !== expected.sha1Hex) {
-      throw new Error('扫描后本地存档已变化，请重新扫描');
-    }
-    FileUtils.writeBytesAtomic(dest, bytes);
-  }
+    const fields = new ProtobufReader(respBytes).readAllFields();
+    const urlHost = ProtobufReader.findFirst(fields, 5)?.asString() ?? remote.urlHost;
+    const urlPath = ProtobufReader.findFirst(fields, 6)?.asString() ?? remote.urlPath;
+    const useHttps = ProtobufReader.findFirst(fields, 7)?.asBool() ?? true;
 
-  private async fetchCloudContent(session: SteamSession, remote: CloudFileMeta): Promise<Uint8Array> {
-    const payload = new ProtobufWriter().writeUint32(1, remote.appId)
-      .writeString(2, remote.filename).writeUint32(3, 1).finish();
-    const response = await this.callCloudProtobuf(SteamEndpoints.CLOUD_CLIENT_DOWNLOAD, session.accessToken, payload);
-    const transfer = SteamCloudProtocol.parseDownload(response, remote);
-    const req = http.createHttp();
+    if (urlHost.length === 0) {
+      throw new Error(`No download host returned for cloud file ${remote.filename}`);
+    }
+    const downloadUrl = `${useHttps ? 'https' : 'http'}://${urlHost}${urlPath}`;
+
+    const httpReq = http.createHttp();
     try {
-      const resp = await req.request(transfer.url, {
+      const resp = await httpReq.request(downloadUrl, {
         method: http.RequestMethod.GET,
-        header: transfer.headers,
         expectDataType: http.HttpDataType.ARRAY_BUFFER,
         connectTimeout: 15000,
         readTimeout: 30000
       });
-      if (resp.responseCode !== 200) throw new Error(`Cloud GET failed HTTP ${resp.responseCode}`);
-      return new Uint8Array(resp.result as ArrayBuffer);
+      if (resp.responseCode < 200 || resp.responseCode >= 300) {
+        throw new Error(`Cloud CDN GET failed HTTP ${resp.responseCode}`);
+      }
+      const bytes = new Uint8Array(resp.result as ArrayBuffer);
+      FileUtils.writeBytesAtomic(destPath, bytes);
     } finally {
-      req.destroy();
+      httpReq.destroy();
     }
   }
 
   private async uploadSingleSaveFile(
-    session: SteamSession, appId: number, local: LocalSaveSnapshot
+    session: SteamSession,
+    appId: number,
+    local: LocalSaveSnapshot
   ): Promise<void> {
-    const bytes = FileUtils.readBytes(local.absolutePath);
-    if (bytes.length !== local.size || await FileUtils.computeSha1Hex(bytes) !== local.sha1Hex) {
-      throw new Error('扫描后本地存档已变化，请重新扫描');
-    }
-    if (SteamCloudPlanner.accountKey(session, appId) === 'demo') {
-      FileUtils.writeBytesAtomic(this.demoPath(appId, local.rootName, local.relativePath), bytes);
+    const fileBytes = FileUtils.readBytes(local.absolutePath);
+
+    if (session.isDemoMode) {
+      const demoCloudPath = `${this.sandboxFilesDir}/demo_steam_cloud/${appId}/${local.relativePath}`;
+      FileUtils.writeBytesAtomic(demoCloudPath, fileBytes);
       this.upsertDemoCloudRegistry(appId, local);
       return;
     }
 
-    const sha = HexCodec.decode(local.sha1Hex);
-    const start = new ProtobufWriter().writeUint32(1, appId)
-      .writeUint32(2, bytes.length).writeUint32(3, bytes.length).writeBytes(4, sha)
-      .writeUint64(5, BigInt(local.timestampSec)).writeString(6, local.cloudFilename).finish();
-    const response = await this.callCloudProtobuf(SteamEndpoints.CLOUD_BEGIN_UPLOAD, session.accessToken, start);
-    const blocks = SteamCloudProtocol.parseUpload(response, bytes.length);
-    for (let i = 0; i < blocks.length; i++) {
-      const block = blocks[i];
-      const body = block.explicitBody ?? bytes.subarray(block.offset, block.offset + block.length);
-      const req = http.createHttp();
+    // Step 1: ClientBeginFileUpload
+    const shaBytes = HexCodec.decode(local.sha1Hex);
+    const beginReq = new ProtobufWriter();
+    beginReq.writeUint32(1, appId);
+    beginReq.writeUint32(2, fileBytes.length); // file_size
+    beginReq.writeUint32(3, fileBytes.length); // raw_file_size
+    beginReq.writeBytes(4, shaBytes);          // file_sha
+    beginReq.writeUint64(5, BigInt(local.timestampSec));
+    beginReq.writeString(6, local.cloudFilename);
+    beginReq.writeUint32(7, 1);                // platforms_to_sync = All
+
+    const beginRespBytes = await this.callCloudProtobuf(
+      SteamEndpoints.CLOUD_BEGIN_UPLOAD,
+      session.accessToken,
+      beginReq.finish(),
+      false
+    );
+    const instr = this.parseBeginUploadResponse(beginRespBytes);
+
+    // Step 2: HTTP PUT raw file data to Valve/S3 presigned URL
+    let transferSucceeded = false;
+    if (instr.urlHost.length > 0) {
+      const putUrl = `${instr.useHttps ? 'https' : 'http'}://${instr.urlHost}${instr.urlPath}`;
+      const putHeaders: Record<string, string> = {};
+      for (let i = 0; i < instr.headers.length; i++) {
+        putHeaders[instr.headers[i].name] = instr.headers[i].value;
+      }
+      const putReq = http.createHttp();
       try {
-        const resp = await req.request(block.url, {
-          method: block.method === 3 ? http.RequestMethod.POST : http.RequestMethod.PUT,
-          header: block.headers,
-          extraData: body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength),
+        const putResp = await putReq.request(putUrl, {
+          method: http.RequestMethod.PUT,
+          header: putHeaders,
+          extraData: fileBytes.buffer.slice(fileBytes.byteOffset, fileBytes.byteOffset + fileBytes.byteLength),
           connectTimeout: 20000,
           readTimeout: 45000
         });
-        if (resp.responseCode < 200 || resp.responseCode >= 300) {
-          throw new Error(`Cloud upload failed HTTP ${resp.responseCode}`);
+        transferSucceeded = putResp.responseCode >= 200 && putResp.responseCode < 300;
+        if (!transferSucceeded) {
+          throw new Error(`Cloud PUT failed HTTP ${putResp.responseCode}`);
         }
       } finally {
-        req.destroy();
+        putReq.destroy();
       }
+    } else {
+      // Server already has identical content hash (deduplicated)
+      transferSucceeded = true;
     }
 
-    const commit = new ProtobufWriter().writeBool(1, true).writeUint32(2, appId)
-      .writeBytes(3, sha).writeString(4, local.cloudFilename).finish();
-    const ack = await this.callCloudProtobuf(SteamEndpoints.CLOUD_COMMIT_UPLOAD, session.accessToken, commit);
-    SteamCloudProtocol.requireCommitted(ack);
+    // Step 3: ClientCommitFileUpload
+    const commitReq = new ProtobufWriter();
+    commitReq.writeBool(1, transferSucceeded);
+    commitReq.writeUint32(2, appId);
+    commitReq.writeBytes(3, shaBytes);
+    commitReq.writeString(4, local.cloudFilename);
+
+    await this.callCloudProtobuf(
+      SteamEndpoints.CLOUD_COMMIT_UPLOAD,
+      session.accessToken,
+      commitReq.finish(),
+      false
+    );
+  }
+
+  private parseBeginUploadResponse(bytes: Uint8Array): BeginUploadInstruction {
+    const fields = new ProtobufReader(bytes).readAllFields();
+    const headers: UploadHttpHeader[] = [];
+    const headerFields = ProtobufReader.findAll(fields, 6);
+    for (let i = 0; i < headerFields.length; i++) {
+      const hf = new ProtobufReader(headerFields[i].asBytes()).readAllFields();
+      const name = ProtobufReader.findFirst(hf, 1)?.asString() ?? '';
+      const value = ProtobufReader.findFirst(hf, 2)?.asString() ?? '';
+      if (name.length > 0) {
+        headers.push({ name: name, value: value });
+      }
+    }
+    return {
+      ugcid: ProtobufReader.findFirst(fields, 1)?.asBigInt().toString() ?? '0',
+      timestamp: ProtobufReader.findFirst(fields, 2)?.asNumber() ?? 0,
+      urlHost: ProtobufReader.findFirst(fields, 3)?.asString() ?? '',
+      urlPath: ProtobufReader.findFirst(fields, 4)?.asString() ?? '',
+      useHttps: ProtobufReader.findFirst(fields, 5)?.asBool() ?? true,
+      headers: headers,
+      blockUpload: ProtobufReader.findFirst(fields, 7)?.asBool() ?? false
+    };
   }
 
   private getDemoCloudRegistryPath(appId: number): string {
@@ -454,11 +505,9 @@ export class SteamCloudSyncService {
       return [];
     }
     try {
-      const list = JSON.parse(FileUtils.readText(path)) as CloudFileMeta[];
-      if (!Array.isArray(list)) throw new Error('Invalid registry');
-      return list;
+      return JSON.parse(FileUtils.readText(path)) as CloudFileMeta[];
     } catch (_e) {
-      throw new Error('离线云存档索引损坏，已停止同步');
+      return [];
     }
   }
 
@@ -478,7 +527,7 @@ export class SteamCloudSyncService {
     };
     let found = false;
     for (let i = 0; i < list.length; i++) {
-      if (SteamCloudPlanner.filenameKey(list[i].filename) === SteamCloudPlanner.filenameKey(updated.filename)) {
+      if (list[i].filename.toLowerCase() === updated.filename.toLowerCase()) {
         list[i] = updated;
         found = true;
         break;

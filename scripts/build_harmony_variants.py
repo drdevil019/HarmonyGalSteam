@@ -23,16 +23,12 @@ PROFILES = {
     },
     "harmonyos7": {
         "zip_name": "HarmonyGalSteam-HarmonyOS7-API26.zip",
-        "label": "HarmonyOS 7.0 (API 26.0.0)",
+        "label": "HarmonyOS 7.0 (API 26.0.1)",
         "version_suffix": "7.0"
     }
 }
 
-EXCLUDE_DIRS = {".git", "dist", "node_modules", "__pycache__", ".hvigor", "build", "oh_modules",
-                ".idea", ".cxx", ".venv", ".ssh"}
-EXCLUDE_SUFFIXES = {".p12", ".p7b", ".cer", ".csr", ".jks", ".keystore", ".key", ".pem",
-                    ".pfx", ".hap", ".app", ".hsp", ".har", ".pyc"}
-EXCLUDE_FILES = {"local.properties", ".ds_store", "thumbs.db", ".npmrc", ".ohpmrc", ".git"}
+EXCLUDE_DIRS = {".git", ".sign", ".idea", ".cxx", "dist", "node_modules", "__pycache__", ".hvigor", "build", "oh_modules"}
 
 
 def apply_profile_to_dir(profile_name: str, target_root: Path) -> None:
@@ -58,14 +54,9 @@ def build_variant_zips(output_dir: Path) -> list[Path]:
 
         with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
             for dirpath, dirnames, filenames in os.walk(ROOT):
-                dirnames[:] = sorted(d for d in dirnames if d not in EXCLUDE_DIRS
-                                     and not (Path(dirpath) / d).is_symlink()
-                                     and Path(dirpath) / d != output_dir)
-                for fname in sorted(filenames):
+                dirnames[:] = [d for d in dirnames if d not in EXCLUDE_DIRS]
+                for fname in filenames:
                     abs_path = Path(dirpath) / fname
-                    if (abs_path.is_symlink() or fname.lower() in EXCLUDE_FILES
-                            or fname.lower().startswith(".env") or abs_path.suffix.lower() in EXCLUDE_SUFFIXES):
-                        continue
                     rel_posix = abs_path.relative_to(ROOT).as_posix()
                     arc_name = f"HarmonyGalSteam-{prof_name}/{rel_posix}"
                     if rel_posix in overrides:

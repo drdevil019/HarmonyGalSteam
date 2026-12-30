@@ -22,10 +22,12 @@ interface CmServerEndpoint {
   load: number;
 }
 
+interface CmDirectoryPayload {
+  serverlist?: CmServerEndpoint[];
+}
+
 interface CmDirectoryResponse {
-  response?: {
-    serverlist?: CmServerEndpoint[];
-  };
+  response?: CmDirectoryPayload;
 }
 
 interface PendingJob {

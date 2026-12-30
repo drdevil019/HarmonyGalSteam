@@ -13,6 +13,7 @@ local.properties
 *.har
 
 # Signing keys (NEVER commit private signing certificates)
+.sign/
 *.p12
 *.p7b
 *.cer

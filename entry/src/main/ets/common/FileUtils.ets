@@ -10,64 +10,6 @@ export interface LocalFileDescriptor {
   mtimeMs: number;
 }
 
-// Same-directory temp file. A short write, cancellation or failed check must
-// leave the previous destination intact.
-export class AtomicFileWriter {
-  private static nextId: number = 0;
-  private readonly destination: string;
-  private readonly temporary: string;
-  private readonly file: fileIo.File;
-  private closed: boolean = false;
-  private committed: boolean = false;
-
-  constructor(destination: string) {
-    this.destination = destination;
-    const slash = destination.lastIndexOf('/');
-    if (slash > 0) {
-      FileUtils.ensureDir(destination.substring(0, slash));
-    }
-    this.temporary = `${destination}.tmp_${Date.now()}_${AtomicFileWriter.nextId++}`;
-    this.file = fileIo.openSync(this.temporary, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY |
-      fileIo.OpenMode.TRUNC);
-  }
-
-  append(data: Uint8Array): void {
-    if (this.closed) throw new Error('File already closed');
-    let offset = 0;
-    while (offset < data.length) {
-      const chunk = offset === 0 && data.byteOffset === 0 && data.byteLength === data.buffer.byteLength
-        ? data.buffer : data.buffer.slice(data.byteOffset + offset, data.byteOffset + data.byteLength);
-      const written = fileIo.writeSync(this.file.fd, chunk);
-      if (written <= 0) throw new Error('File write made no progress');
-      offset += written;
-    }
-  }
-
-  private close(): void {
-    if (!this.closed) {
-      this.closed = true;
-      fileIo.closeSync(this.file);
-    }
-  }
-
-  commit(): void {
-    fileIo.fsyncSync(this.file.fd);
-    this.close();
-    fileIo.renameSync(this.temporary, this.destination);
-    this.committed = true;
-  }
-
-  dispose(): void {
-    if (!this.committed) {
-      try {
-        this.close();
-      } finally {
-        fileIo.unlinkSync(this.temporary);
-      }
-    }
-  }
-}
-
 export class FileUtils {
   static ensureDir(dirPath: string): void {
     const normalized = dirPath.replace(/\\/g, '/').replace(/\/+$/, '');
@@ -75,19 +17,20 @@ export class FileUtils {
       return;
     }
     const parts = normalized.split('/');
-    let current = '';
-    for (let i = 0; i < parts.length; i++) {
+    let current = normalized.startsWith('/') ? '' : parts[0];
+    const startIdx = normalized.startsWith('/') ? 1 : 1;
+    for (let i = startIdx; i < parts.length; i++) {
       if (parts[i].length === 0) {
         continue;
       }
-      current = i === 0 ? parts[i] : current + '/' + parts[i];
+      current = current + '/' + parts[i];
       if (!fileIo.accessSync(current)) {
         try {
           fileIo.mkdirSync(current);
         } catch (err) {
           // Concurrent directory creation race is harmless
           if (!fileIo.accessSync(current)) {
-            throw new Error(`Failed mkdir ${current}: ${String(err)}`);
+            Logger.error('FileUtils', `Failed mkdir ${current}: ${String(err)}`);
           }
         }
       }
@@ -103,13 +46,18 @@ export class FileUtils {
   }
 
   static writeBytesAtomic(filePath: string, data: Uint8Array): void {
-    const writer = new AtomicFileWriter(filePath);
-    try {
-      writer.append(data);
-      writer.commit();
-    } finally {
-      writer.dispose();
+    const lastSlash = filePath.lastIndexOf('/');
+    if (lastSlash > 0) {
+      FileUtils.ensureDir(filePath.substring(0, lastSlash));
     }
+    const tmpPath = `${filePath}.tmp_${Date.now()}`;
+    const file = fileIo.openSync(tmpPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+    try {
+      fileIo.writeSync(file.fd, data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength));
+    } finally {
+      fileIo.closeSync(file);
+    }
+    fileIo.renameSync(tmpPath, filePath);
   }
 
   static writeTextAtomic(filePath: string, text: string): void {
@@ -121,14 +69,7 @@ export class FileUtils {
     const buf = new ArrayBuffer(stat.size);
     const file = fileIo.openSync(filePath, fileIo.OpenMode.READ_ONLY);
     try {
-      let offset = 0;
-      while (offset < buf.byteLength) {
-        const block = offset === 0 ? buf : new ArrayBuffer(buf.byteLength - offset);
-        const count = fileIo.readSync(file.fd, block);
-        if (count <= 0) throw new Error(`Unexpected EOF: ${filePath}`);
-        if (offset > 0) new Uint8Array(buf).set(new Uint8Array(block, 0, count), offset);
-        offset += count;
-      }
+      fileIo.readSync(file.fd, buf);
     } finally {
       fileIo.closeSync(file);
     }
@@ -195,20 +136,8 @@ export class FileUtils {
   }
 
   static async computeFileSha1Hex(filePath: string): Promise<string> {
-    const md = cryptoFramework.createMd('SHA1');
-    const buffer = new ArrayBuffer(256 * 1024);
-    const file = fileIo.openSync(filePath, fileIo.OpenMode.READ_ONLY);
-    try {
-      let count = fileIo.readSync(file.fd, buffer);
-      while (count > 0) {
-        await md.update({ data: new Uint8Array(buffer, 0, count) });
-        count = fileIo.readSync(file.fd, buffer);
-      }
-      const result = await md.digest();
-      return HexCodec.encode(result.data);
-    } finally {
-      fileIo.closeSync(file);
-    }
+    const bytes = FileUtils.readBytes(filePath);
+    return FileUtils.computeSha1Hex(bytes);
   }
 
   static formatBytes(bytes: number): string {

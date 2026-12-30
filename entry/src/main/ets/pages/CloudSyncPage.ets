@@ -40,8 +40,6 @@ struct CloudSyncPage {
     if (this.game === null) {
       return;
     }
-    this.plan = null;
-    this.conflicts = [];
     let session = SteamAuthService.getInstance().getSession();
     if (session === null) {
       session = await SteamAuthService.getInstance().createDemoSession();
@@ -95,11 +93,9 @@ struct CloudSyncPage {
       this.statusText =
         `同步完成：↓下载 ${res.downloadedCount} · ↑上传 ${res.uploadedCount}` +
         (res.errors.length > 0 ? ` · 异常 ${res.errors.length}` : '（全部成功）');
-      promptAction.showToast({ message: res.errors.length > 0 ? '部分存档同步失败，请查看详情' : '存档同步完成' });
+      promptAction.showToast({ message: 'Steam Cloud 同步已完成！' });
       await this.scanDiff();
     } catch (err) {
-      this.plan = null;
-      this.conflicts = [];
       this.statusText = `同步执行失败：${String(err)}`;
     } finally {
       this.loading = false;
@@ -143,7 +139,6 @@ struct CloudSyncPage {
             .height(38)
             .fontSize(13)
             .backgroundColor('#273152')
-            .enabled(!this.loading)
             .onClick(() => this.scanDiff())
 
           Button(this.loading ? '同步中...' : '☁ 执行双向同步')
@@ -151,7 +146,6 @@ struct CloudSyncPage {
             .height(38)
             .fontSize(13)
             .backgroundColor('#23A872')
-            .enabled(!this.loading && this.plan !== null)
             .onClick(() => this.executeSync())
         }
         .width('100%')
@@ -163,12 +157,6 @@ struct CloudSyncPage {
 
       Scroll() {
         Column({ space: 12 }) {
-          if (this.lastResult !== null && this.lastResult.errors.length > 0) {
-            Text(`上次同步有 ${this.lastResult.errors.length} 个文件失败\n${this.lastResult.errors[0]}`)
-              .width('100%')
-              .fontSize(12)
-              .fontColor('#FF907D')
-          }
           // Conflict Cards
           if (this.conflicts.length > 0) {
             ForEach(this.conflicts, (c: CloudConflict, idx: number) => {

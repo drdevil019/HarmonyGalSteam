@@ -52,7 +52,7 @@ struct VnPlayerPage {
     this.stopAutoSkip();
     this.applyLandscape(false);
     // Auto-flush Steam Cloud on exit if enabled
-    if (this.game !== null && this.game.cloudEnabled && this.prefs !== null && this.prefs.autoCloudSyncOnExit) {
+    if (this.game !== null && this.prefs !== null && this.prefs.autoCloudSyncOnExit) {
       const session = SteamAuthService.getInstance().getSession();
       SaveBridgeManager.getInstance().syncNowIfEnabled(session, this.game.appId, this.game.ufsRules, true);
     }
@@ -66,7 +66,7 @@ struct VnPlayerPage {
       const ctx = getContext(this) as common.UIAbilityContext;
       window.getLastWindow(ctx).then((win: window.Window) => {
         win.setPreferredOrientation(
-          enable ? window.Orientation.AUTO_ROTATION_LANDSCAPE : window.Orientation.AUTO_ROTATION_UNSPECIFIED
+          enable ? window.Orientation.AUTO_ROTATION_LANDSCAPE : window.Orientation.PORTRAIT
         ).catch(() => {});
         win.setWindowSystemBarEnable(enable ? [] : ['status', 'navigation']).catch(() => {});
       }).catch(() => {});
@@ -198,8 +198,7 @@ struct VnPlayerPage {
     if (this.game === null) {
       return;
     }
-    this.saveSlots = SaveBridgeManager.getInstance().listVnSlots(this.game.appId, this.getPrimaryUfsRoot(), 12,
-      SteamAuthService.getInstance().getSession());
+    this.saveSlots = SaveBridgeManager.getInstance().listVnSlots(this.game.appId, this.getPrimaryUfsRoot(), 12);
   }
 
   private async saveToSlot(slotId: number): Promise<void> {
@@ -216,21 +215,14 @@ struct VnPlayerPage {
       playtimeSeconds: Math.floor((Date.now() - this.startedAtMs) / 1000),
       sceneState: this.vm.exportSnapshot()
     };
-    try {
-      SaveBridgeManager.getInstance().saveVnSlot(this.game.appId, slot, this.getPrimaryUfsRoot(),
-        SteamAuthService.getInstance().getSession());
-    } catch (_err) {
-      this.cloudSyncBadge = '本地保存失败';
-      promptAction.showToast({ message: '本地保存失败，请检查剩余存储空间后重试' });
-      return;
-    }
+    SaveBridgeManager.getInstance().saveVnSlot(this.game.appId, slot, this.getPrimaryUfsRoot());
     this.refreshSlots();
     this.cloudSyncBadge = '☁ 同步中...';
     const ok = await SaveBridgeManager.getInstance().syncNowIfEnabled(
       SteamAuthService.getInstance().getSession(),
       this.game.appId,
       this.game.ufsRules,
-      this.game.cloudEnabled && (this.prefs?.autoCloudSyncOnSave ?? true)
+      this.prefs?.autoCloudSyncOnSave ?? true
     );
     this.cloudSyncBadge = ok ? '☁ 已同步' : '☁ 已本地保存';
     promptAction.showToast({ message: `已保存至槽位 ${slotId + 1}${ok ? ' 并同步 Steam Cloud' : ''}` });
@@ -240,8 +232,7 @@ struct VnPlayerPage {
     if (this.game === null || this.vm === null) {
       return;
     }
-    const loaded = SaveBridgeManager.getInstance().loadVnSlot(this.game.appId, slotId, this.getPrimaryUfsRoot(),
-      SteamAuthService.getInstance().getSession());
+    const loaded = SaveBridgeManager.getInstance().loadVnSlot(this.game.appId, slotId, this.getPrimaryUfsRoot());
     if (loaded === null) {
       promptAction.showToast({ message: `槽位 ${slotId + 1} 为空` });
       return;
@@ -280,8 +271,8 @@ struct VnPlayerPage {
           }
         })
 
-      // Layer 2: Character Sprite Presence Overlay (when active in script)
-      if (this.scene !== null && this.scene.centerSprite.length > 0) {
+      // Layer 2: Character Sprite Presence Overlay (hidden during choice prompt to prevent visual overlap)
+      if (this.scene !== null && this.scene.centerSprite.length > 0 && this.scene.activeChoices.length === 0) {
         Column({ space: 6 }) {
           Text('✦')
             .fontSize(42)
@@ -298,16 +289,16 @@ struct VnPlayerPage {
         .hitTestBehavior(HitTestMode.None)
       }
 
-      // Layer 3: Interactive Branch Choice Overlay
+      // Layer 3: Interactive Branch Choice Overlay (positioned cleanly above dialogue box with elevated zIndex)
       if (this.scene !== null && this.scene.activeChoices.length > 0) {
         Column({ space: 12 }) {
           ForEach(this.scene.activeChoices, (choice: VnChoiceOption, idx: number) => {
             Button(choice.text)
-              .width('62%')
+              .width('58%')
               .height(44)
               .fontSize(15)
               .fontWeight(FontWeight.Medium)
-              .backgroundColor('#DD1B2038')
+              .backgroundColor('#EE181D34')
               .fontColor('#FFFFFF')
               .border({ width: 1.5, color: '#FF6B9E' })
               .borderRadius(12)
@@ -316,8 +307,10 @@ struct VnPlayerPage {
         }
         .width('100%')
         .height('100%')
+        .padding({ top: 48, bottom: 168 })
         .justifyContent(FlexAlign.Center)
         .alignItems(HorizontalAlign.Center)
+        .zIndex(20)
       }
 
       // Layer 4: Top Status Strip

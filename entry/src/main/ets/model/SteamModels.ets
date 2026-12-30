@@ -50,7 +50,7 @@ export interface SteamGame {
   installPath: string;
   installedSizeBytes: number;
   cloudEnabled: boolean;
-  cloudSyncStatus: string; // 'synced' | 'pending_upload' | 'pending_download' | 'conflict' | 'failed' | 'unknown'
+  cloudSyncStatus: string; // 'synced' | 'pending_upload' | 'pending_download' | 'conflict' | 'unknown'
   lastCloudSyncAt: number;
   ufsRules: UfsSaveRule[];
 }
@@ -152,10 +152,6 @@ export interface CloudSyncPlan {
   toUpload: LocalSaveSnapshot[];
   conflicts: CloudConflict[];
   upToDateCount: number;
-  localFiles: LocalSaveSnapshot[];
-  remoteFiles: CloudFileMeta[];
-  matchingFiles: LocalSaveSnapshot[];
-  accountKey: string;
 }
 
 export interface CloudSyncResult {

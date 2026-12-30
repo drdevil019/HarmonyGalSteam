@@ -1,6 +1,6 @@
 {
   "modelVersion": "5.0.0",
-  "description": "HarmonyGalSteam - Native HarmonyOS NEXT Steam Galgame Client with Depot Downloader, Steam Cloud UFS Sync & Multi-Engine VN Runtime",
+  "description": "HarmonyGalSteam (HarmonyOS 5.0 Mainstream / API 12-15)",
   "dependencies": {},
   "devDependencies": {
     "@ohos/hypium": "1.0.19",

@@ -32,7 +32,7 @@ struct Index {
   };
 
   @State currentTab: number = 0;
-  @StorageLink(AppStorageKeys.LIBRARY) games: SteamGame[] = [];
+  @State games: SteamGame[] = [];
   @State filterMode: string = 'all'; // 'all' | 'vn' | 'installed'
   @State searchKeyword: string = '';
   @State loadingLibrary: boolean = false;
@@ -73,10 +73,11 @@ struct Index {
       } else {
         this.games = await lib.fetchOwnedGames(this.session);
       }
+      AppStorage.setOrCreate(AppStorageKeys.LIBRARY, this.games);
     } catch (err) {
       Logger.error('Index', `Library refresh failed: ${String(err)}`);
       promptAction.showToast({ message: `同步游戏库失败：${String(err)}` });
-      this.games = SteamLibraryService.getInstance().buildDemoLibrary(true);
+      this.games = SteamLibraryService.getInstance().buildDemoLibrary();
     } finally {
       this.loadingLibrary = false;
     }
@@ -104,41 +105,32 @@ struct Index {
       promptAction.showToast({ message: '请先登录 Steam 账号或启用体验沙盒' });
       return;
     }
-    if (this.syncingAllCloud) return;
-    const session = this.session;
     this.syncingAllCloud = true;
     let syncedGames = 0;
     let conflictGames = 0;
-    let failedGames = 0;
     try {
       const cloud = SteamCloudSyncService.getInstance();
       for (let i = 0; i < this.games.length; i++) {
-        if (this.session === null || this.session.steamId64 !== session.steamId64) break;
         const g = this.games[i];
-        if (!g.installedOnPhone || !g.cloudEnabled) continue;
-        try {
-          const plan = await cloud.planSync(session, g.appId, g.ufsRules);
-          const result = await cloud.executeSyncPlan(session, plan);
-          if (result.conflictCount > 0) {
-            g.cloudSyncStatus = 'conflict';
-            conflictGames++;
-          } else if (result.errors.length > 0) {
-            g.cloudSyncStatus = 'failed';
-            failedGames++;
-          } else {
-            g.cloudSyncStatus = 'synced';
-            g.lastCloudSyncAt = Date.now();
-            syncedGames++;
-          }
-        } catch (_err) {
-          g.cloudSyncStatus = 'failed';
-          failedGames++;
+        if (!g.installedOnPhone || !g.cloudEnabled) {
+          continue;
+        }
+        const plan = await cloud.planSync(this.session, g.appId, g.ufsRules);
+        if (plan.conflicts.length > 0) {
+          g.cloudSyncStatus = 'conflict';
+          conflictGames++;
+        } else {
+          await cloud.executeSyncPlan(this.session, plan);
+          g.cloudSyncStatus = 'synced';
+          g.lastCloudSyncAt = Date.now();
+          syncedGames++;
         }
       }
-      this.games = this.games.slice();
       promptAction.showToast({
-        message: `批量同步：成功 ${syncedGames} 款，冲突 ${conflictGames} 款，失败 ${failedGames} 款`
+        message: `批量云同步完成：成功 ${syncedGames} 款${conflictGames > 0 ? `，冲突 ${conflictGames} 款` : ''}`
       });
+    } catch (err) {
+      promptAction.showToast({ message: `云同步出错：${String(err)}` });
     } finally {
       this.syncingAllCloud = false;
     }
@@ -155,10 +147,12 @@ struct Index {
             .fontWeight(FontWeight.Bold)
             .fontColor('#FFFFFF')
           Text(this.session !== null
-            ? `${this.session.personaName} · SteamID ${this.session.steamId64}`
-            : '未绑定 Steam 账号（当前展示内置测试与精选库）')
+            ? `${this.session.personaName} · ${this.session.steamId64}`
+            : '未绑定 Steam · 内置测试与精选库')
             .fontSize(12)
             .fontColor('#9AA3C2')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
@@ -183,7 +177,7 @@ struct Index {
           .height(38)
           .backgroundColor('#181C2B')
           .fontColor('#FFFFFF')
-          .placeholderColor('#6E7796')
+          .placeholderColor('#8A93B2')
           .borderRadius(10)
           .onChange((val: string) => {
             this.searchKeyword = val;
@@ -316,7 +310,6 @@ struct Index {
           .backgroundColor('#23A872')
           .fontColor('#FFFFFF')
           .borderRadius(10)
-          .enabled(!this.syncingAllCloud)
           .onClick(() => this.syncAllInstalledCloudSaves())
       }
       .width('100%')
@@ -413,18 +406,6 @@ struct Index {
           .width('100%')
 
           Row() {
-            Text('退出原生播放器时自动同步')
-              .fontSize(13)
-              .fontColor('#D1D7EC')
-              .layoutWeight(1)
-            Toggle({ type: ToggleType.Switch, isOn: this.prefs.autoCloudSyncOnExit })
-              .onChange((val: boolean) => {
-                this.prefs.autoCloudSyncOnExit = val;
-              })
-          }
-          .width('100%')
-
-          Row() {
             Text('进入游玩页面自动锁定横屏')
               .fontSize(13)
               .fontColor('#D1D7EC')
@@ -448,10 +429,11 @@ struct Index {
             .fontSize(13)
             .fontWeight(FontWeight.Bold)
             .fontColor('#FFFFFF')
-          TextInput({ placeholder: '可选填入 https://steamcommunity.com/dev/apikey', text: this.webApiKeyInput })
+          TextInput({ placeholder: '可选填入 steamcommunity.com/dev/apikey', text: this.webApiKeyInput })
             .height(38)
             .backgroundColor('#111421')
             .fontColor('#FFFFFF')
+            .placeholderColor('#8A93B2')
             .borderRadius(8)
             .onChange((v: string) => {
               this.webApiKeyInput = v;
@@ -487,6 +469,7 @@ struct Index {
             .height(38)
             .backgroundColor('#111421')
             .fontColor('#FFFFFF')
+            .placeholderColor('#8A93B2')
             .borderRadius(8)
             .onChange((v: string) => {
               this.companionHost = v;
@@ -495,6 +478,7 @@ struct Index {
             .height(38)
             .backgroundColor('#111421')
             .fontColor('#FFFFFF')
+            .placeholderColor('#8A93B2')
             .borderRadius(8)
             .onChange((v: string) => {
               this.companionToken = v;
@@ -584,27 +568,42 @@ struct Index {
     .height('100%')
   }
 
+  @Builder
+  private customTabBar(title: string, icon: string, index: number) {
+    Column({ space: 2 }) {
+      Text(icon)
+        .fontSize(16)
+      Text(title)
+        .fontSize(11)
+        .fontWeight(this.currentTab === index ? FontWeight.Bold : FontWeight.Normal)
+        .fontColor(this.currentTab === index ? '#A78BFA' : '#9AA3C2')
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+  }
+
   build() {
     Tabs({ barPosition: BarPosition.End, index: this.currentTab }) {
       TabContent() {
         this.buildLibraryTab()
       }
-      .tabBar('游戏库')
+      .tabBar(this.customTabBar('游戏库', '🎮', 0))
 
       TabContent() {
         this.buildDownloadsTab()
       }
-      .tabBar('下载')
+      .tabBar(this.customTabBar('下载', '⬇', 1))
 
       TabContent() {
         this.buildCloudTab()
       }
-      .tabBar('云存档')
+      .tabBar(this.customTabBar('云存档', '☁', 2))
 
       TabContent() {
         this.buildSettingsTab()
       }
-      .tabBar('设置')
+      .tabBar(this.customTabBar('设置', '⚙', 3))
     }
     .barBackgroundColor('#131624')
     .backgroundColor('#0F111A')
