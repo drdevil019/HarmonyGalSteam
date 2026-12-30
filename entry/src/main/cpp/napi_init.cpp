@@ -292,6 +292,17 @@ napi_value DecodeTextAuto(napi_env env, napi_callback_info info) {
     return res;
 }
 
+napi_value InspectPeExecutable(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string path = argc >= 1 ? GetStringArg(env, args[0]) : "";
+    std::string json = harmonygal::ArchiveReader::InspectPeExecutable(path);
+    napi_value res = nullptr;
+    napi_create_string_utf8(env, json.c_str(), json.size(), &res);
+    return res;
+}
+
 // OH_NativeXComponent lifecycle callbacks
 void OnSurfaceCreatedCB(OH_NativeXComponent* component, void* window) {
     uint64_t width = 1280, height = 720;
@@ -342,7 +353,8 @@ static napi_value Init(napi_env env, napi_value exports) {
         { "decodeTlgToBmp", nullptr, DecodeTlgToBmp, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "parsePsbScenario", nullptr, ParsePsbScenario, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "decodeNscriptDat", nullptr, DecodeNscriptDat, nullptr, nullptr, nullptr, napi_default, nullptr },
-        { "decodeTextAuto", nullptr, DecodeTextAuto, nullptr, nullptr, nullptr, napi_default, nullptr }
+        { "decodeTextAuto", nullptr, DecodeTextAuto, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "inspectPeExecutable", nullptr, InspectPeExecutable, nullptr, nullptr, nullptr, napi_default, nullptr }
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
 

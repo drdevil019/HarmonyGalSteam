@@ -10,7 +10,9 @@ enum class ArchiveFormat {
     UNKNOWN,
     KIRIKIRI_XP3,
     RENPY_RPA,
-    ONSCRIPTER_NSA
+    ONSCRIPTER_NSA,
+    ARTEMIS_PFS,
+    BGI_ARC
 };
 
 struct Xp3Segment {
@@ -50,6 +52,7 @@ public:
     static std::string ParsePsbScenarioToKag(const uint8_t* data, size_t len);
     static std::string DecodeNscriptDat(const uint8_t* data, size_t len);
     static std::string DecodeTextAuto(const uint8_t* data, size_t len);
+    static std::string InspectPeExecutable(const std::string& filePath);
 };
 
 } // namespace harmonygal

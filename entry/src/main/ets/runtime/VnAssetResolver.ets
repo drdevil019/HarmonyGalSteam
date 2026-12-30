@@ -6,6 +6,7 @@
 // 3. Built-in high-resolution anime visual novel rawfile artwork & audio pack
 
 import { fileUri } from '@kit.CoreFileKit';
+import { util } from '@kit.ArkTS';
 import { FileUtils, LocalFileDescriptor } from '../common/FileUtils';
 import { Logger } from '../common/Logger';
 import galEngine from 'libgalengine.so';
@@ -152,7 +153,14 @@ export class VnAssetResolver {
         this.indexMapLoose(this.looseVideos, normRel, f.absolutePath);
       } else if (this.isScriptFile(normRel)) {
         this.looseScripts.push(f);
-      } else if (normRel.endsWith('.xp3') || normRel.endsWith('.rpa') || normRel.endsWith('.nsa') || normRel.endsWith('.sar')) {
+      } else if (
+        normRel.endsWith('.xp3') ||
+        normRel.endsWith('.rpa') ||
+        normRel.endsWith('.nsa') ||
+        normRel.endsWith('.sar') ||
+        normRel.endsWith('.pfs') ||
+        normRel.endsWith('.arc')
+      ) {
         this.indexSingleArchive(f.absolutePath);
       }
     }
@@ -206,7 +214,26 @@ export class VnAssetResolver {
     if (lower.endsWith('nscript.dat')) {
       return galEngine.decodeNscriptDat(ab);
     }
-    return galEngine.decodeTextAuto(ab);
+    const utf8Text = galEngine.decodeTextAuto(ab);
+    // If UTF-8 decoding produced replacement characters, auto-decode Japanese Shift-JIS (CP932) or Chinese GBK (CP936)
+    if (utf8Text.includes('\uFFFD')) {
+      try {
+        const sjisDecoder = util.TextDecoder.create('shift_jis', { ignoreBOM: true });
+        const sjisText = sjisDecoder.decodeToString(rawBytes);
+        if (!sjisText.includes('\uFFFD')) {
+          return sjisText;
+        }
+      } catch (_e) {
+        // fallback to GBK
+      }
+      try {
+        const gbkDecoder = util.TextDecoder.create('gbk', { ignoreBOM: true });
+        return gbkDecoder.decodeToString(rawBytes);
+      } catch (_e) {
+        // return UTF-8 best effort
+      }
+    }
+    return utf8Text;
   }
 
   loadNamedScript(storageName: string): string | null {

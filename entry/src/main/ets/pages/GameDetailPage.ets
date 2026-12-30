@@ -487,14 +487,23 @@ struct GameDetailPage {
                   .borderRadius(10)
                   .onClick(() => this.importLocalGameFiles())
 
-                Button('🖥 Companion')
+                Button('🖥 Win容器')
                   .layoutWeight(1)
                   .height(34)
                   .fontSize(11)
                   .backgroundColor('#1E2A44')
                   .fontColor('#9EC0FF')
                   .borderRadius(10)
-                  .onClick(() => this.pullFromCompanion())
+                  .onClick(() => {
+                    router.pushUrl({
+                      url: 'pages/WinContainerPage',
+                      params: {
+                        appId: this.game?.appId ?? 0,
+                        gameName: this.game?.zhName ?? '',
+                        installPath: this.game?.installPath ?? ''
+                      }
+                    });
+                  })
 
                 if (this.game.installedOnPhone) {
                   Button('🗑 清理')

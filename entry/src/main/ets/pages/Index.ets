@@ -231,6 +231,19 @@ struct Index {
           .onClick(() => {
             this.filterMode = 'installed';
           })
+
+        Blank()
+
+        Text('🖥 Win容器')
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#9EF0D0')
+          .backgroundColor('#1A3238')
+          .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+          .borderRadius(999)
+          .onClick(() => {
+            router.pushUrl({ url: 'pages/WinContainerPage' });
+          })
       }
       .width('100%')
       .padding({ left: 16, right: 16 })

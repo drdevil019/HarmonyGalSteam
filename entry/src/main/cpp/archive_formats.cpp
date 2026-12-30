@@ -643,13 +643,19 @@ ArchiveIndex ParseNsa(const std::string& filePath) {
 ArchiveFormat ArchiveReader::DetectFormat(const std::string& filePath) {
     std::ifstream ifs(filePath, std::ios::binary);
     if (!ifs.is_open()) return ArchiveFormat::UNKNOWN;
-    uint8_t magic[12]{};
+    uint8_t magic[16]{};
     ifs.read(reinterpret_cast<char*>(magic), sizeof(magic));
     if (std::memcmp(magic, kXp3Magic, 11) == 0) {
         return ArchiveFormat::KIRIKIRI_XP3;
     }
     if (std::memcmp(magic, "RPA-3.0 ", 8) == 0 || std::memcmp(magic, "RPA-2.0 ", 8) == 0) {
         return ArchiveFormat::RENPY_RPA;
+    }
+    if (std::memcmp(magic, "pf8", 3) == 0 || std::memcmp(magic, "pf6", 3) == 0) {
+        return ArchiveFormat::ARTEMIS_PFS;
+    }
+    if (std::memcmp(magic, "PackFile    ", 12) == 0 || std::memcmp(magic, "BURIKO ARC20", 12) == 0) {
+        return ArchiveFormat::BGI_ARC;
     }
     std::string lower = filePath;
     std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
@@ -659,11 +665,126 @@ ArchiveFormat ArchiveReader::DetectFormat(const std::string& filePath) {
     return ArchiveFormat::UNKNOWN;
 }
 
+namespace {
+
+ArchiveIndex ParseArtemisPfs(const std::string& filePath) {
+    ArchiveIndex idx;
+    idx.format = ArchiveFormat::ARTEMIS_PFS;
+    idx.archivePath = filePath;
+    std::ifstream ifs(filePath, std::ios::binary | std::ios::ate);
+    if (!ifs.is_open()) { idx.error = "Unable to open PFS archive"; return idx; }
+    size_t fileSize = static_cast<size_t>(ifs.tellg());
+    if (fileSize < 12) { idx.error = "PFS file too small"; return idx; }
+    ifs.seekg(0);
+    uint8_t hdr[11]{};
+    ifs.read(reinterpret_cast<char*>(hdr), 11);
+    bool isPf8 = (std::memcmp(hdr, "pf8", 3) == 0);
+    uint32_t indexSize = ReadLE32(hdr + 3);
+    uint32_t count = ReadLE32(hdr + 7);
+    if (indexSize < 4 || 7 + static_cast<size_t>(indexSize) > fileSize || count > 200000) {
+        idx.error = "Invalid PFS index header";
+        return idx;
+    }
+    std::vector<uint8_t> table(indexSize);
+    ifs.seekg(7);
+    ifs.read(reinterpret_cast<char*>(table.data()), static_cast<std::streamsize>(indexSize));
+
+    // For pf8, compute 20-byte SHA-1 XOR key over raw index table bytes
+    std::string xorKeyBytes;
+    if (isPf8) {
+        std::string hex = SteamCrypto::Sha1Hex(table.data(), table.size());
+        if (hex.size() == 40) {
+            xorKeyBytes.resize(20);
+            for (size_t i = 0; i < 20; ++i) {
+                auto hVal = [](char c) -> uint8_t {
+                    if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
+                    if (c >= 'a' && c <= 'f') return static_cast<uint8_t>(c - 'a' + 10);
+                    if (c >= 'A' && c <= 'F') return static_cast<uint8_t>(c - 'A' + 10);
+                    return 0;
+                };
+                xorKeyBytes[i] = static_cast<char>((hVal(hex[i * 2]) << 4) | hVal(hex[i * 2 + 1]));
+            }
+        }
+    }
+
+    size_t pos = 4; // skip count
+    for (uint32_t i = 0; i < count && pos + 4 <= table.size(); ++i) {
+        uint32_t nameLen = ReadLE32(table.data() + pos);
+        pos += 4;
+        if (pos + nameLen + 12 > table.size()) break;
+        std::string name(reinterpret_cast<const char*>(table.data() + pos), nameLen);
+        std::replace(name.begin(), name.end(), '\\', '/');
+        pos += nameLen;
+        pos += 4; // reserved
+        uint32_t offset = ReadLE32(table.data() + pos);
+        uint32_t size = ReadLE32(table.data() + pos + 4);
+        pos += 8;
+
+        ArchiveEntry e;
+        e.path = std::move(name);
+        e.offset = offset;
+        e.originalSize = size;
+        e.packedSize = size;
+        e.compressed = false;
+        e.flags = isPf8 ? 8 : 6;
+        e.prefixBytes = xorKeyBytes; // store 20-byte XOR key for pf8 extraction
+        idx.entries.push_back(std::move(e));
+    }
+    return idx;
+}
+
+ArchiveIndex ParseBgiArc(const std::string& filePath) {
+    ArchiveIndex idx;
+    idx.format = ArchiveFormat::BGI_ARC;
+    idx.archivePath = filePath;
+    std::ifstream ifs(filePath, std::ios::binary | std::ios::ate);
+    if (!ifs.is_open()) { idx.error = "Unable to open BGI ARC archive"; return idx; }
+    size_t fileSize = static_cast<size_t>(ifs.tellg());
+    if (fileSize < 16) { idx.error = "BGI ARC file too small"; return idx; }
+    ifs.seekg(0);
+    uint8_t hdr[16]{};
+    ifs.read(reinterpret_cast<char*>(hdr), 16);
+    bool isV2 = (std::memcmp(hdr, "BURIKO ARC20", 12) == 0);
+    uint32_t count = ReadLE32(hdr + 12);
+    size_t recSize = isV2 ? 128 : 32;
+    size_t nameMax = isV2 ? 96 : 16;
+    uint64_t dataBase = 16 + static_cast<uint64_t>(count) * recSize;
+    if (count > 100000 || dataBase > fileSize) {
+        idx.error = "Invalid BGI ARC entry table";
+        return idx;
+    }
+    std::vector<uint8_t> toc(static_cast<size_t>(count) * recSize);
+    ifs.read(reinterpret_cast<char*>(toc.data()), static_cast<std::streamsize>(toc.size()));
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint8_t* rec = toc.data() + static_cast<size_t>(i) * recSize;
+        size_t nLen = 0;
+        while (nLen < nameMax && rec[nLen] != 0) nLen++;
+        std::string name(reinterpret_cast<const char*>(rec), nLen);
+        std::replace(name.begin(), name.end(), '\\', '/');
+        uint32_t relOff = ReadLE32(rec + nameMax);
+        uint32_t sz = ReadLE32(rec + nameMax + 4);
+        if (!name.empty()) {
+            ArchiveEntry e;
+            e.path = std::move(name);
+            e.offset = dataBase + relOff;
+            e.originalSize = sz;
+            e.packedSize = sz;
+            e.compressed = false;
+            idx.entries.push_back(std::move(e));
+        }
+    }
+    return idx;
+}
+
+} // namespace
+
 ArchiveIndex ArchiveReader::ReadIndex(const std::string& filePath) {
     ArchiveFormat fmt = DetectFormat(filePath);
     if (fmt == ArchiveFormat::KIRIKIRI_XP3) return ParseXp3(filePath);
     if (fmt == ArchiveFormat::RENPY_RPA) return ParseRpa(filePath);
     if (fmt == ArchiveFormat::ONSCRIPTER_NSA) return ParseNsa(filePath);
+    if (fmt == ArchiveFormat::ARTEMIS_PFS) return ParseArtemisPfs(filePath);
+    if (fmt == ArchiveFormat::BGI_ARC) return ParseBgiArc(filePath);
 
     ArchiveIndex empty;
     empty.archivePath = filePath;
@@ -752,6 +873,12 @@ std::vector<uint8_t> ArchiveReader::ExtractEntry(const std::string& filePath, co
         }
         return raw;
     }
+    if (idx.format == ArchiveFormat::ARTEMIS_PFS && matched->flags == 8 && matched->prefixBytes.size() == 20) {
+        for (size_t i = 0; i < raw.size(); ++i) {
+            raw[i] ^= static_cast<uint8_t>(matched->prefixBytes[i % 20]);
+        }
+        return raw;
+    }
     return raw;
 }
 
@@ -777,6 +904,8 @@ std::string ArchiveReader::IndexToJson(const ArchiveIndex& idx) {
     if (idx.format == ArchiveFormat::KIRIKIRI_XP3) fmtName = "kirikiri_xp3";
     else if (idx.format == ArchiveFormat::RENPY_RPA) fmtName = "renpy_rpa";
     else if (idx.format == ArchiveFormat::ONSCRIPTER_NSA) fmtName = "onscripter_nsa";
+    else if (idx.format == ArchiveFormat::ARTEMIS_PFS) fmtName = "artemis_pfs";
+    else if (idx.format == ArchiveFormat::BGI_ARC) fmtName = "bgi_arc";
 
     std::ostringstream oss;
     oss << "{\"format\":\"" << fmtName
@@ -1296,6 +1425,86 @@ std::string ArchiveReader::ParsePsbScenarioToKag(const uint8_t* data, size_t len
     if (emittedLines == 0) return {};
     kag << "[end]\n";
     return kag.str();
+}
+
+// =========================================================================
+// 7. Windows PE32 / PE32+ (.exe/.dll) Binary Analyzer for Wine Container
+// =========================================================================
+std::string ArchiveReader::InspectPeExecutable(const std::string& filePath) {
+    std::ifstream ifs(filePath, std::ios::binary | std::ios::ate);
+    if (!ifs.is_open()) {
+        return "{\"valid\":false,\"error\":\"Unable to open executable\"}";
+    }
+    size_t fileSize = static_cast<size_t>(ifs.tellg());
+    if (fileSize < 128) {
+        return "{\"valid\":false,\"error\":\"File too small for Windows PE\"}";
+    }
+    size_t sampleLen = std::min<size_t>(fileSize, 512 * 1024);
+    std::vector<uint8_t> buf(sampleLen);
+    ifs.seekg(0);
+    ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(sampleLen));
+
+    if (buf[0] != 'M' || buf[1] != 'Z') {
+        return "{\"valid\":false,\"error\":\"Missing DOS MZ header\"}";
+    }
+    uint32_t peOff = ReadLE32(buf.data() + 60);
+    if (peOff + 24 + 96 > sampleLen || std::memcmp(buf.data() + peOff, "PE\0\0", 4) != 0) {
+        return "{\"valid\":false,\"error\":\"Invalid PE signature\"}";
+    }
+
+    uint16_t machine = ReadLE16(buf.data() + peOff + 4);
+    uint16_t sections = ReadLE16(buf.data() + peOff + 6);
+    uint16_t optMagic = ReadLE16(buf.data() + peOff + 24);
+    uint16_t subsystem = ReadLE16(buf.data() + peOff + 24 + 68);
+
+    std::string arch = "unknown";
+    if (machine == 0x014C) arch = "x86 (Win32)";
+    else if (machine == 0x8664) arch = "x86_64 (Win64)";
+    else if (machine == 0xAA64) arch = "ARM64 (Windows)";
+
+    std::string subStr = (subsystem == 2) ? "Windows GUI" : ((subsystem == 3) ? "Windows Console" : "Other");
+
+    // Scan printable ASCII hints for engine / graphics DLL imports
+    std::string sampleStr(reinterpret_cast<const char*>(buf.data()), sampleLen);
+    std::string lowerSample = sampleStr;
+    std::transform(lowerSample.begin(), lowerSample.end(), lowerSample.begin(), ::tolower);
+
+    std::vector<std::string> hints;
+    const char* probes[] = {
+        "d3d9.dll", "d3d11.dll", "opengl32.dll", "dsound.dll", "xaudio2",
+        "steam_api.dll", "steam_api64.dll", "unityplayer.dll", "krkr",
+        "kirikiri", "siglusengine", "artemis", "ethornell", "python3",
+        "nw.dll", "electron", "renpy"
+    };
+    for (const char* p : probes) {
+        if (lowerSample.find(p) != std::string::npos) {
+            hints.emplace_back(p);
+        }
+    }
+
+    std::string backend = "wine_container";
+    if (lowerSample.find("nw.dll") != std::string::npos || lowerSample.find("electron") != std::string::npos) {
+        backend = "arkweb_native";
+    } else if (lowerSample.find("krkr") != std::string::npos || lowerSample.find("kirikiri") != std::string::npos ||
+               lowerSample.find("renpy") != std::string::npos || lowerSample.find("artemis") != std::string::npos ||
+               lowerSample.find("ethornell") != std::string::npos) {
+        backend = "native_core_or_wine";
+    }
+
+    std::ostringstream oss;
+    oss << "{\"valid\":true,\"arch\":\"" << arch
+        << "\",\"peFormat\":\"" << (optMagic == 0x20B ? "PE32+" : "PE32")
+        << "\",\"subsystem\":\"" << subStr
+        << "\",\"sections\":" << sections
+        << ",\"fileSize\":" << fileSize
+        << ",\"recommendedBackend\":\"" << backend
+        << "\",\"detectedHints\":[";
+    for (size_t i = 0; i < hints.size(); ++i) {
+        if (i > 0) oss << ",";
+        oss << "\"" << hints[i] << "\"";
+    }
+    oss << "]}";
+    return oss.str();
 }
 
 } // namespace harmonygal

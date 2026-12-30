@@ -6,6 +6,7 @@ import { Logger } from '../common/Logger';
 import { OsCompat } from '../common/OsCompat';
 import { RuntimePreferences } from '../model/GalgameModels';
 import { SaveBridgeManager } from '../runtime/SaveBridgeManager';
+import { WinePrefixManager } from '../runtime/WinePrefixManager';
 import { SteamAuthService } from '../steam/SteamAuthService';
 import { SteamCloudSyncService } from '../steam/SteamCloudSyncService';
 import { SteamCmClient } from '../steam/SteamCmClient';
@@ -24,6 +25,7 @@ export default class EntryAbility extends UIAbility {
     SteamDepotDownloader.getInstance().setSandboxDir(filesDir);
     SteamCloudSyncService.getInstance().setSandboxDir(filesDir);
     SaveBridgeManager.getInstance().setSandboxDir(filesDir);
+    WinePrefixManager.getInstance().init(filesDir);
 
     const defaultPrefs: RuntimePreferences = {
       textSpeedCharsPerSec: 45,

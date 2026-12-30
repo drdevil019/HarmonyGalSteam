@@ -5,6 +5,7 @@
     "pages/GameDetailPage",
     "pages/VnPlayerPage",
     "pages/WebPlayerPage",
-    "pages/CloudSyncPage"
+    "pages/CloudSyncPage",
+    "pages/WinContainerPage"
   ]
 }

@@ -255,6 +255,158 @@ def scan_steam_library(steam_root: Optional[Path] = None) -> List[Dict[str, Any]
 
 
 # ---------------------------------------------------------------------------
+# Interactive Windows / Linux-Wine Desktop Streamer & Input Injector
+# ---------------------------------------------------------------------------
+def capture_desktop_frame() -> Tuple[bytes, str]:
+    """Capture host Windows/Wine desktop frame as JPEG (via Pillow if present) or pure Win32 BMP."""
+    try:
+        from PIL import ImageGrab  # type: ignore
+        img = ImageGrab.grab()
+        img.thumbnail((1280, 720))
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=76)
+        return buf.getvalue(), "image/jpeg"
+    except Exception:
+        pass
+
+    if os.name == "nt":
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            gdi32 = ctypes.windll.gdi32
+            w = user32.GetSystemMetrics(0)
+            h = user32.GetSystemMetrics(1)
+            hdc_src = user32.GetDC(0)
+            hdc_mem = gdi32.CreateCompatibleDC(hdc_src)
+            hbmp = gdi32.CreateCompatibleBitmap(hdc_src, w, h)
+            gdi32.SelectObject(hdc_mem, hbmp)
+            gdi32.BitBlt(hdc_mem, 0, 0, w, h, hdc_src, 0, 0, 0x00CC0020)
+            bmi = struct.pack("<IiiHHIIiiII", 40, w, -h, 1, 24, 0, 0, 0, 0, 0, 0)
+            stride = ((w * 3 + 3) & ~3)
+            raw = ctypes.create_string_buffer(stride * h)
+            gdi32.GetDIBits(hdc_mem, hbmp, 0, h, raw, bmi, 0)
+            gdi32.DeleteObject(hbmp)
+            gdi32.DeleteDC(hdc_mem)
+            user32.ReleaseDC(0, hdc_src)
+            pixel_bytes = raw.raw
+            file_hdr = struct.pack("<2sIHHI", b"BM", 54 + len(pixel_bytes), 0, 0, 54)
+            return file_hdr + bmi + pixel_bytes, "image/bmp"
+        except Exception:
+            pass
+    return b"", "application/octet-stream"
+
+
+def inject_mouse_event(norm_x: float, norm_y: float, button: str = "left") -> bool:
+    nx = max(0.0, min(1.0, float(norm_x)))
+    ny = max(0.0, min(1.0, float(norm_y)))
+    if os.name == "nt":
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            w = user32.GetSystemMetrics(0)
+            h = user32.GetSystemMetrics(1)
+            user32.SetCursorPos(int(nx * w), int(ny * h))
+            if button == "left":
+                user32.mouse_event(0x0002, 0, 0, 0, 0)  # LEFTDOWN
+                user32.mouse_event(0x0004, 0, 0, 0, 0)  # LEFTUP
+            elif button == "right":
+                user32.mouse_event(0x0008, 0, 0, 0, 0)  # RIGHTDOWN
+                user32.mouse_event(0x0010, 0, 0, 0, 0)  # RIGHTUP
+            return True
+        except Exception:
+            return False
+    return False
+
+
+def inject_key_event(key_name: str, action: str = "tap") -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        if key_name == "MOUSE_RIGHT":
+            user32.mouse_event(0x0008, 0, 0, 0, 0)
+            user32.mouse_event(0x0010, 0, 0, 0, 0)
+            return True
+        if key_name == "WHEEL_UP":
+            user32.mouse_event(0x0800, 0, 0, 120, 0)
+            return True
+        vk_map = {"CTRL": 0x11, "SPACE": 0x20, "ENTER": 0x0D, "ESC": 0x1B}
+        vk = vk_map.get(key_name.upper(), 0)
+        if vk == 0:
+            return False
+        if action == "down":
+            user32.keybd_event(vk, 0, 0, 0)
+        elif action == "up":
+            user32.keybd_event(vk, 0, 0x0002, 0)
+        else:
+            user32.keybd_event(vk, 0, 0, 0)
+            user32.keybd_event(vk, 0, 0x0002, 0)
+        return True
+    except Exception:
+        return False
+
+
+STREAM_VIEW_HTML = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no" />
+<title>HarmonyGalSteam Windows/Wine Desktop</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; user-select:none; }
+  html, body { width:100vw; height:100vh; overflow:hidden; background:#05060b; display:flex; align-items:center; justify-content:center; }
+  #screen { max-width:100vw; max-height:100vh; width:100%; height:100%; object-fit:contain; touch-action:none; }
+</style>
+</head>
+<body>
+<img id="screen" alt="Windows/Wine Desktop Stream" />
+<script>
+const img = document.getElementById('screen');
+let busy = false;
+async function pollFrame() {
+  if (!busy) {
+    busy = true;
+    try {
+      const resp = await fetch('/stream/frame?t=' + Date.now(), { cache: 'no-store' });
+      if (resp.ok) {
+        const blob = await resp.blob();
+        const url = URL.createObjectURL(blob);
+        const old = img.src;
+        img.src = url;
+        if (old && old.startsWith('blob:')) URL.revokeObjectURL(old);
+      }
+    } catch (e) {}
+    busy = false;
+  }
+  setTimeout(pollFrame, 65);
+}
+pollFrame();
+
+img.addEventListener('click', (ev) => {
+  const rect = img.getBoundingClientRect();
+  const nx = (ev.clientX - rect.left) / Math.max(1, rect.width);
+  const ny = (ev.clientY - rect.top) / Math.max(1, rect.height);
+  fetch('/api/input/mouse', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ x: nx, y: ny, button: 'left' })
+  }).catch(() => {});
+});
+
+window.__harmonySendKey = (key, action) => {
+  fetch('/api/input/key', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ key, action: action || 'tap' })
+  }).catch(() => {});
+};
+</script>
+</body>
+</html>"""
+
+
+# ---------------------------------------------------------------------------
 # LAN HTTP Bridge Server
 # ---------------------------------------------------------------------------
 def make_handler(steam_root: Optional[Path], token: str):
@@ -272,6 +424,26 @@ def make_handler(steam_root: Optional[Path], token: str):
             self.end_headers()
             self.wfile.write(body)
 
+        def do_POST(self) -> None:
+            if not self._check_auth():
+                self._send_json(401, {"ok": False, "error": "Invalid pairing token"})
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            try:
+                data = json.loads(raw.decode("utf-8", errors="ignore"))
+            except Exception:
+                data = {}
+            if self.path == "/api/input/mouse":
+                ok = inject_mouse_event(data.get("x", 0.5), data.get("y", 0.5), data.get("button", "left"))
+                self._send_json(200, {"ok": ok})
+                return
+            if self.path == "/api/input/key":
+                ok = inject_key_event(str(data.get("key", "")), str(data.get("action", "tap")))
+                self._send_json(200, {"ok": ok})
+                return
+            self._send_json(404, {"ok": False, "error": "Not found"})
+
         def do_GET(self) -> None:
             if not self._check_auth():
                 self._send_json(401, {"ok": False, "error": "Invalid pairing token"})
@@ -280,10 +452,29 @@ def make_handler(steam_root: Optional[Path], token: str):
                 games = scan_steam_library(steam_root)
                 self._send_json(200, {
                     "ok": True,
-                    "serverName": "HarmonyGalSteam PC Companion",
-                    "version": "1.0.0",
+                    "serverName": "HarmonyGalSteam Windows/Wine Container Host",
+                    "version": "2.0.0",
                     "games": games,
                 })
+                return
+            if self.path.startswith("/stream/view"):
+                html_bytes = STREAM_VIEW_HTML.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html_bytes)))
+                self.end_headers()
+                self.wfile.write(html_bytes)
+                return
+            if self.path.startswith("/stream/frame"):
+                frame_bytes, mime = capture_desktop_frame()
+                if not frame_bytes:
+                    self._send_json(503, {"ok": False, "error": "Screen capture unavailable"})
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", mime)
+                self.send_header("Content-Length", str(len(frame_bytes)))
+                self.end_headers()
+                self.wfile.write(frame_bytes)
                 return
             m = re.match(r"^/api/export/(\d+)/first\.ks$", self.path)
             if m:
@@ -307,8 +498,12 @@ def make_handler(steam_root: Optional[Path], token: str):
     return CompanionHandler
 
 
+class ThreadingTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    allow_reuse_address = True
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="HarmonyGalSteam PC Companion Server & Unpacker")
+    parser = argparse.ArgumentParser(description="HarmonyGalSteam PC Companion & Windows/Wine Stream Host")
     parser.add_argument("--host", default="0.0.0.0", help="Bind host (default 0.0.0.0)")
     parser.add_argument("--port", type=int, default=8765, help="Bind port (default 8765)")
     parser.add_argument("--steam-root", type=Path, default=None, help="Custom Steam installation path")
@@ -330,9 +525,9 @@ def main() -> None:
         print(json.dumps({"archive": str(p), "count": len(entries), "entries": entries[:50]}, ensure_ascii=False, indent=2, default=str))
         return
 
-    with socketserver.TCPServer((args.host, args.port), make_handler(args.steam_root, args.token)) as httpd:
-        print(f"HarmonyGalSteam PC Companion listening on http://{args.host}:{args.port}")
-        print("Enter this address in HarmonyOS App -> 设置 -> PC Companion")
+    with ThreadingTCPServer((args.host, args.port), make_handler(args.steam_root, args.token)) as httpd:
+        print(f"HarmonyGalSteam Windows/Wine Container Host listening on http://{args.host}:{args.port}")
+        print("Enter this address in HarmonyOS App -> 🖥 Win容器 -> Windows/Wine 宿主地址")
         httpd.serve_forever()
 
 

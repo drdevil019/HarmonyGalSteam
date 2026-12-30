@@ -49,3 +49,5 @@ export const parsePsbScenario: (psbOrMdfBytes: ArrayBuffer) => string;
 export const decodeNscriptDat: (nscriptBytes: ArrayBuffer) => string;
 
 export const decodeTextAuto: (rawTextBytes: ArrayBuffer) => string;
+
+export const inspectPeExecutable: (exePath: string) => string;
