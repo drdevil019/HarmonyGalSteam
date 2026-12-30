@@ -1,3 +1,4 @@
+import { validateDepot, safeDepotPath, ReceiptFile } from './InstallCheck';
 // SteamPipe Depot Downloader for HarmonyOS NEXT
 // Downloads Steam game depots directly into HarmonyOS phone sandbox with AES-256-CBC decryption,
 // chunk decompression (via native libgalengine.so), SHA-1 verification, resume checkpoints, and Companion LAN fallback.
@@ -63,6 +64,7 @@ export type DownloadProgressCallback = (task: DownloadTask) => void;
 export class SteamDepotDownloader {
   private static instance: SteamDepotDownloader | null = null;
   private sandboxFilesDir: string = '';
+  private activeApps: Set<number> = new Set<number>();
   private pausedTasks: Set<string> = new Set<string>();
   private preferredCellId: number = 0;
   private hostCooldownUntil: Map<string, number> = new Map<string, number>();
@@ -342,24 +344,7 @@ export class SteamDepotDownloader {
 
   // Live Steam PICS Depot & Branch Inspector (modeled on Ziqi-Yang/steam-depot-android)
   async inspectAppDepots(session: SteamSession, appId: number, branch: string = 'public'): Promise<SteamAppDepotPreview> {
-    if (session.isDemoMode) {
-      return {
-        appId: appId,
-        branch: 'public',
-        availableBranches: ['public'],
-        depots: [{
-          depotId: appId + 1,
-          name: 'Offline Sandbox Demo Depot',
-          osList: 'windows',
-          manifestGid: '8847291048271649201',
-          maxSizeBytes: 655360,
-          language: ''
-        }],
-        totalEstimatedBytes: 655360,
-        sourceNote: '当前为离线体验账号：登录真实 Steam 账号后可实时查看正版 Depot 与分支体积。'
-      };
-    }
-
+    if (session.isDemoMode) throw new Error('查源需要登录 Steam');
     const cm = SteamCmClient.getInstance();
     if (!cm.isLoggedOn()) {
       await cm.connectAndLogon(session);
@@ -457,7 +442,7 @@ export class SteamDepotDownloader {
     for (let i = 0; i < depots.length; i++) {
       const d = depots[i];
       const os = d.osList.toLowerCase();
-      if (os.length > 0 && !os.includes('windows') && !os.includes('linux')) {
+      if (os.length > 0 && !os.includes('windows')) {
         continue;
       }
       const lang = d.language.toLowerCase();
@@ -466,7 +451,7 @@ export class SteamDepotDownloader {
       }
       filtered.push(d);
     }
-    return filtered.length > 0 ? filtered : depots;
+    return filtered;
   }
 
   // Full end-to-end download of a Steam game onto the HarmonyOS phone sandbox
@@ -476,8 +461,8 @@ export class SteamDepotDownloader {
     gameName: string,
     onProgress: DownloadProgressCallback
   ): Promise<DownloadTask> {
-    const targetDir = `${this.sandboxFilesDir}/games/${appId}`;
-    FileUtils.ensureDir(targetDir);
+    const finalDir = this.getGameDir(appId);
+    const targetDir = finalDir+'.incoming';
 
     const task: DownloadTask = {
       taskId: `dl_${appId}_${Date.now()}`,
@@ -498,12 +483,15 @@ export class SteamDepotDownloader {
     this.pausedTasks.delete(task.taskId);
     onProgress(task);
 
-    // Demo Mode: stage a richly illustrated playable VN package into phone sandbox
-    if (session.isDemoMode) {
-      return this.stageDemoDownload(task, onProgress);
+    if (session.isDemoMode || this.activeApps.has(appId) || !Number.isSafeInteger(appId) || appId<=0) {
+      task.status='failed';
+      task.errorMessage=session.isDemoMode?'体验账号不能下载 Steam 游戏':'无效或重复的下载任务';
+      onProgress(task);
+      return task;
     }
-
+    this.activeApps.add(appId);
     try {
+      const receipt = new Map<string, ReceiptFile>();
       const cm = SteamCmClient.getInstance();
       if (!cm.isLoggedOn()) {
         await cm.connectAndLogon(session);
@@ -532,6 +520,13 @@ export class SteamDepotDownloader {
         throw new Error(`AppID ${appId} 未发现公开可下载的 Steam Depot`);
       }
 
+      const revision = depots.map((d: SteamDepotInfo) => d.depotId+'-'+d.manifestGid).join(',');
+      const revisionFile = targetDir+'/.harmonygal_revision';
+      if (FileUtils.exists(targetDir) && (!FileUtils.exists(revisionFile) || FileUtils.readText(revisionFile)!==revision)) {
+        FileUtils.deleteRecursive(targetDir);
+      }
+      FileUtils.ensureDir(targetDir);
+      FileUtils.writeTextAtomic(revisionFile,revision);
       // Persist raw appinfo VDF inside game directory for UFS cloud rule extraction
       FileUtils.writeTextAtomic(`${targetDir}/.harmonygal_appinfo.vdf`, appInfos[0].vdfText);
 
@@ -554,8 +549,7 @@ export class SteamDepotDownloader {
           keyResp = await cm.requestDepotDecryptionKey(depot.depotId, depot.sharedFromAppId);
         }
         if (keyResp.eresult !== 1 || keyResp.depotKey.length !== 32) {
-          Logger.warn('SteamDepot', `Skip depot ${depot.depotId}: no decryption key (EResult=${keyResp.eresult})`);
-          continue;
+          throw new Error('缺少 Depot '+depot.depotId+' 授权，未发布不完整安装');
         }
         const depotKeyBuf = keyResp.depotKey.buffer.slice(
           keyResp.depotKey.byteOffset,
@@ -586,6 +580,8 @@ export class SteamDepotDownloader {
           }
         );
 
+        const entries = validateDepot(manifest,depot.depotId,depot.manifestGid);
+        for (let j=0;j<entries.length;j++) receipt.set(entries[j].name,entries[j]);
         task.status = 'downloading';
         task.totalBytes += manifest.totalUncompressedSize;
         for (let fi = 0; fi < manifest.files.length; fi++) {
@@ -602,10 +598,17 @@ export class SteamDepotDownloader {
         }
       }
 
-      if (downloadedDepotsCount === 0) {
-        throw new Error(`当前 Steam 账号未获得 AppID ${appId} 的 Depot 解密密钥（请确认该游戏已购入当前账号库中，或点击下方离线测试包/PC伴侣同步）`);
+      if (downloadedDepotsCount!==depots.length || receipt.size===0) throw new Error('没有完整的游戏文件');
+      FileUtils.writeTextAtomic(targetDir+'/.harmonygal_receipt.json',JSON.stringify(Array.from(receipt.values())));
+      const backup=finalDir+'.previous-'+Date.now();
+      const replacing=FileUtils.exists(finalDir);
+      if (replacing) FileUtils.renameFile(finalDir,backup);
+      try { FileUtils.renameFile(targetDir,finalDir); }
+      catch (err) {
+        if (replacing) FileUtils.renameFile(backup,finalDir);
+        throw new Error('无法提交安装目录');
       }
-
+      task.targetDir=finalDir;
       task.status = 'completed';
       onProgress(task);
       Logger.info('SteamDepot', `Completed download of AppID ${appId} into ${targetDir}`);
@@ -616,7 +619,7 @@ export class SteamDepotDownloader {
       onProgress(task);
       Logger.error('SteamDepot', `Download failed for ${appId}: ${task.errorMessage}`);
       return task;
-    }
+    } finally { this.activeApps.delete(appId); }
   }
 
   private loadResumeSet(targetDir: string, depotId: number, manifestGid: string): Set<string> {
@@ -673,8 +676,8 @@ export class SteamDepotDownloader {
           chunk.uncompressedSize
         );
         const plainBytes = new Uint8Array(plainBuf);
-        if (plainBytes.length === 0 && chunk.uncompressedSize > 0) {
-          throw new Error(`Empty decrypted chunk ${chunk.chunkSha1Hex}`);
+        if (plainBytes.length !== chunk.uncompressedSize) {
+          throw new Error(`Unexpected chunk size ${chunk.chunkSha1Hex}`);
         }
         // Verify Steam's 0-seeded Adler32 checksum to instantly catch corrupted CDN edge responses
         if (chunk.checksumAdler32 !== 0 && plainBytes.length > 0) {
@@ -717,13 +720,6 @@ export class SteamDepotDownloader {
         continue;
       }
       const destPath = `${task.targetDir}/${entry.filename}`;
-      // Fast resume checkpoint: if already verified in resume file AND exact size matches on disk, skip instantaneously!
-      if (completedSet.has(entry.filename) && FileUtils.safeFileSize(destPath) === entry.size) {
-        task.downloadedBytes += entry.size;
-        task.completedChunks += entry.chunks.length;
-        onProgress(task);
-        continue;
-      }
       // Full SHA-1 resume check if file exists from a prior partial session
       if (FileUtils.exists(destPath) && entry.fileSha1Hex.length === 40 && FileUtils.safeFileSize(destPath) === entry.size) {
         const existingSha1 = await FileUtils.computeFileSha1Hex(destPath);
@@ -769,7 +765,8 @@ export class SteamDepotDownloader {
       }
 
       // Streaming SHA-1 verification before atomic rename commit
-      if (entry.fileSha1Hex.length === 40 && entry.size > 0) {
+      if (FileUtils.safeFileSize(tmpPath)!==entry.size) throw new Error('文件长度错误 '+entry.filename);
+      if (entry.fileSha1Hex.length === 40) {
         const actualSha1 = await FileUtils.computeFileSha1Hex(tmpPath);
         if (actualSha1.toLowerCase() !== entry.fileSha1Hex.toLowerCase()) {
           FileUtils.deleteRecursive(tmpPath);
@@ -790,176 +787,18 @@ export class SteamDepotDownloader {
   // In-place integrity verifier for downloaded Steam games (modeled on Steam & StS2 Launcher)
   async verifyInstalledGame(appId: number): Promise<VerifyGameResult> {
     const targetDir = this.getGameDir(appId);
-    if (!FileUtils.exists(targetDir)) {
-      return { totalFiles: 0, intactFiles: 0, damagedOrMissingFiles: 0, summary: '游戏目录不存在，请先下载或导入。' };
+    const record=targetDir+'/.harmonygal_receipt.json';
+    if (!FileUtils.exists(record)) throw new Error('没有 Steam 校验清单，不能确认完整性');
+    const files=JSON.parse(FileUtils.readText(record)) as ReceiptFile[];
+    if (!files.length) throw new Error('安装清单为空');
+    let damaged=0;
+    for (let i=0;i<files.length;i++) {
+      const entry=files[i];
+      const path=targetDir+'/'+entry.name;
+      if (!safeDepotPath(entry.name) || FileUtils.safeFileSize(path)!==entry.size ||
+        await FileUtils.computeFileSha1Hex(path)!==entry.sha) damaged++;
     }
-    const files = FileUtils.listFilesRecursive(targetDir);
-    let total = 0;
-    let intact = 0;
-    let damaged = 0;
-    for (let i = 0; i < files.length; i++) {
-      const f = files[i];
-      if (f.relativePath.startsWith('.harmonygal_') || f.relativePath.endsWith('.dlpart')) {
-        continue;
-      }
-      total++;
-      const sz = FileUtils.safeFileSize(f.absolutePath);
-      if (sz >= 0) {
-        intact++;
-      } else {
-        damaged++;
-      }
-    }
-    // Check cached manifest files if present for exact SHA-1 validation on unencrypted manifests
-    return {
-      totalFiles: total,
-      intactFiles: intact,
-      damagedOrMissingFiles: damaged,
-      summary: damaged === 0
-        ? `✅ 校验通过：共 ${intact}/${total} 个本地文件完整可用`
-        : `⚠ 发现 ${damaged}/${total} 个异常文件，建议点击「重下 Steam」自动增量修复`
-    };
-  }
-
-  // Stage an offline illustrated demo scenario for immediate sandbox verification
-  async stageOfflineDemoPackage(
-    appId: number,
-    gameName: string,
-    onProgress: DownloadProgressCallback
-  ): Promise<DownloadTask> {
-    const targetDir = `${this.sandboxFilesDir}/games/${appId}`;
-    FileUtils.ensureDir(targetDir);
-    const task: DownloadTask = {
-      taskId: `demo_${appId}_${Date.now()}`,
-      appId: appId,
-      gameName: gameName,
-      depotId: appId + 1,
-      manifestGid: '8847291048271649201',
-      status: 'downloading',
-      totalBytes: 1024 * 640,
-      downloadedBytes: 0,
-      totalChunks: 8,
-      completedChunks: 0,
-      speedBytesPerSec: 0,
-      targetDir: targetDir,
-      errorMessage: '',
-      startedAt: Date.now()
-    };
-    return this.stageDemoDownload(task, onProgress);
-  }
-
-  private async stageDemoDownload(
-    task: DownloadTask,
-    onProgress: DownloadProgressCallback
-  ): Promise<DownloadTask> {
-    task.depotId = task.appId + 1;
-    task.manifestGid = '8847291048271649201';
-    task.totalBytes = 1024 * 640;
-    task.totalChunks = 8;
-    task.status = 'downloading';
-    onProgress(task);
-
-    for (let i = 1; i <= 8; i++) {
-      if (this.pausedTasks.has(task.taskId)) {
-        task.status = 'paused';
-        onProgress(task);
-        return task;
-      }
-      await new Promise<void>((resolve) => setTimeout(resolve, 140));
-      task.completedChunks = i;
-      task.downloadedBytes = i * 81920;
-      task.speedBytesPerSec = 520 * 1024;
-      onProgress(task);
-    }
-
-    const isSenren = task.appId === 1144400 || task.gameName.includes('千恋');
-    const heroBg = isSenren ? 'bg_shrine_autumn' : 'bg_sakura_evening';
-    const heroSprite = isSenren ? 'chara_murasame' : 'chara_sora';
-    const heroName = isSenren ? '丛雨 (Murasame)' : '苍井空音';
-
-    // Write a rich multi-scene visual novel KAG3 script with real background CGs & character sprites
-    const sampleKs = isSenren ? [
-      '; HarmonyGalSteam 穗织风物体验章 · Kirikiri KAG3 / PSB 兼容脚本',
-      `*start`,
-      `[bg storage="${heroBg}"]`,
-      `[bgm storage="bgm_shrine_autumn"]`,
-      `[chara_show name="murasame" slot="center" storage="${heroSprite}"]`,
-      `【${heroName}】「主人！傍晚的穗织神社红叶满山，朱红鸟居在夕阳下是不是格外漂亮呀？」[p]`,
-      `[playse storage="se_chime"]`,
-      `【${heroName}】「《${task.gameName}》完整 PC 级播放引擎已经启动：支持多轨 BGM/语音/音效、逐字打字机、震动闪光转场、16:9 原比例、CG 鉴赏与 12 槽位 Steam Cloud 云存档！」[p]`,
-      `[quake]`,
-      `【${heroName}】「只要从 Steam 下载或通过「📂 导入本地」拷贝 PC 版的 .xp3 / .scn(PSB) / .rpa / .nsa 档案，就能原生解包运行完整原版内容哦。」[p]`,
-      `[choice text="前往石阶下的温泉旅馆庭院（体验双立绘高亮与 BGM 切换）" target="*branch_sakura"]`,
-      `[choice text="登上山顶观星台（体验闪光转场与云存档测试）" target="*branch_night"]`,
-      `[s]`,
-      `*branch_sakura`,
-      `[flash]`,
-      `[set var="route" value="sakura_inn"]`,
-      `[bg storage="bg_sakura_evening"]`,
-      `[bgm storage="bgm_sakura_evening"]`,
-      `[chara_hide_all]`,
-      `[chara_show name="murasame" slot="left" storage="${heroSprite}"]`,
-      `[chara_show name="sora" slot="right" storage="chara_sora"]`,
-      `【${heroName}】「看呀，暮色樱花坂道的风景和 BGM 都切换过来啦！多角色同屏时，当前发言角色会自动高亮，另一位柔和压暗。」[p]`,
-      `【苍井空音】「点击顶部“⚙ 设置”可实时调节打字机速度、BGM/CV/SE 音量和 16:9 原比例；上滑呼出回看，下滑隐藏 UI！」[p]`,
-      `[jump target="*ending"]`,
-      `*branch_night`,
-      `[fadeout]`,
-      `[set var="route" value="starlight_shrine"]`,
-      `[bg storage="bg_starlight_night"]`,
-      `[bgm storage="bgm_sakura_evening"]`,
-      `[chara_hide_all]`,
-      `[chara_show name="murasame" slot="center" storage="${heroSprite}"]`,
-      `【${heroName}】「夜幕降临，满天繁星映照着山下的温泉街灯火……这段剧情分支已经记录进存档变量啦。」[p]`,
-      `【${heroName}】「无论在 PC 还是鸿蒙手机上，都能随时读档无缝续玩哦！」[p]`,
-      `[jump target="*ending"]`,
-      `*ending`,
-      `[unlock_achievement id="ACH_SENREN_DEMO"]`,
-      `【系统】「《${task.gameName}》PC 级互动体验章节完结！你可以体验 12 槽位读档、CG 鉴赏或导入/下载完整原版游戏档案。」[p]`,
-      `[end]`
-    ].join('\n') : [
-      '; HarmonyGalSteam Downloaded Demo Scenario',
-      `*start`,
-      `[bg storage="${heroBg}"]`,
-      `[bgm storage="bgm_nostalgia"]`,
-      `[chara_show name="sora" slot="center" storage="${heroSprite}"]`,
-      `【${heroName}】「欢迎来到纯血鸿蒙手机端！《${task.gameName}》已成功载入本地沙盒。」[p]`,
-      `[bg storage="bg_school_morning"]`,
-      `【${heroName}】「现在已经切换到晨光教室 CG 场景。点击下方的存档按钮，进度会自动按 Steam UFS 目录规则保存并同步至 Steam Cloud。」[p]`,
-      `[choice text="测试星空夜景与云存档分支" target="*branch_cloud"]`,
-      `[choice text="查看多引擎自适应与双立绘展示" target="*branch_engine"]`,
-      `[s]`,
-      `*branch_cloud`,
-      `[set var="route" value="cloud"]`,
-      `[bg storage="bg_starlight_night"]`,
-      `【${heroName}】「已记录分支变量 route=cloud！你随时可以在 PC 与鸿蒙手机之间无缝接力游玩。」[p]`,
-      `[jump target="*ending"]`,
-      `*branch_engine`,
-      `[set var="route" value="engine"]`,
-      `[bg storage="bg_shrine_autumn"]`,
-      `[chara_show name="sora" slot="left" storage="chara_sora"]`,
-      `[chara_show name="murasame" slot="right" storage="chara_murasame"]`,
-      `【${heroName}】「本应用原生适配 Kirikiri(.xp3/.tlg)、Ren'Py(.rpa)、ONScripter(.nsa) 与 ArkWeb(Tyrano/RPGM/WebGAL)。」[p]`,
-      `[jump target="*ending"]`,
-      `*ending`,
-      `[unlock_achievement id="ACH_TRUE_END"]`,
-      `【系统】「体验章节结束！存档已准备同步至 Steam Cloud。」[p]`,
-      `[end]`
-    ].join('\n');
-
-    FileUtils.writeTextAtomic(`${task.targetDir}/data/scenario/first.ks`, sampleKs);
-    FileUtils.writeTextAtomic(
-      `${task.targetDir}/manifest.json`,
-      JSON.stringify({
-        appId: task.appId,
-        name: task.gameName,
-        engine: 'kirikiri',
-        downloadedAt: Date.now()
-      })
-    );
-
-    task.status = 'completed';
-    onProgress(task);
-    return task;
+    return { totalFiles:files.length, intactFiles:files.length-damaged, damagedOrMissingFiles:damaged,
+      summary:damaged ? '缺失或损坏 '+damaged+' 个文件，请重新下载' : files.length+' 个文件的长度及 SHA-1 均匹配' };
   }
 }

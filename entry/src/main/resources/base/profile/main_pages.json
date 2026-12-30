@@ -1,6 +1,7 @@
 {
   "src": [
     "pages/Index",
+    "pages/OfflinePage",
     "pages/LoginPage",
     "pages/GameDetailPage",
     "pages/VnPlayerPage",

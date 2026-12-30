@@ -2,12 +2,14 @@
 // Pure ArkTS - handles UFS VDF rules, HarmonyOS sandbox path virtualization, glob matching & conflict detection
 
 import { KNOWN_STEAM_GALGAMES, SteamUfsRoot } from '../common/Constants';
+import { SandboxPath } from '../common/SandboxPath';
 import { VdfNode, VdfParser } from '../common/VdfParser';
 import {
   CloudConflict,
   CloudFileMeta,
   CloudSyncPlan,
   LocalSaveSnapshot,
+  SteamSession,
   UfsSaveRule
 } from '../model/SteamModels';
 
@@ -18,16 +20,28 @@ export interface SyncBaselineRecord {
 }
 
 export class SteamCloudPlanner {
+  // Keep the existing offline sandbox. Live accounts get their own save roots
+  // so a demo slot or another user's save cannot be uploaded automatically.
+  static accountKey(session: SteamSession | null, appId: number): string {
+    if (session === null || session.isDemoMode || appId === 9999001 || appId === 9999002) return 'demo';
+    if (!/^[0-9]+$/.test(session.steamId64)) throw new Error('Missing Steam account');
+    return session.steamId64;
+  }
+
+  static accountBase(filesDir: string, account: string): string {
+    if (account === 'demo') return filesDir;
+    if (!/^[0-9]+$/.test(account)) throw new Error('Invalid Steam account');
+    return `${filesDir}/accounts/${account}`;
+  }
+
   // Parse Steam PICSProductInfo VDF and extract all ufs.savefiles rules
   static extractUfsRulesFromVdf(appId: number, vdfText: string): UfsSaveRule[] {
     const rules: UfsSaveRule[] = [];
     if (vdfText.trim().length > 0) {
       const root = VdfParser.parseText(vdfText);
-      // Real Steam PICS AppInfo VDF wraps everything under `"appinfo" -> "ufs" -> "savefiles"`
+      // AppInfo VDF either has top-level `ufs` or `<appId> -> ufs`
       let ufsNode: VdfNode | null = root.getPath(['appinfo', 'ufs', 'savefiles']);
-      if (ufsNode === null) {
-        ufsNode = root.getPath(['ufs', 'savefiles']);
-      }
+      if (ufsNode===null) ufsNode=root.getPath(['ufs','savefiles']);
       if (ufsNode === null) {
         ufsNode = root.getPath([String(appId), 'ufs', 'savefiles']);
       }
@@ -103,18 +117,22 @@ export class SteamCloudPlanner {
   ): string {
     const cleanBase = sandboxBaseDir.replace(/\\/g, '/').replace(/\/+$/, '');
     const subdir = SteamUfsRoot.toSandboxSubdir(rootName);
-    const cleanRel = relativePath
-      .replace(/\\/g, '/')
-      .replace(/^\/+/, '')
-      .replace(/\.\.\//g, '');
+    if (!Number.isSafeInteger(appId) || appId <= 0 ||
+      (subdir === 'default_root' && rootName.toLowerCase() !== 'default')) {
+      throw new Error('Invalid app ID or unsupported UFS root');
+    }
+    const cleanRel = SandboxPath.relative(relativePath);
     return `${cleanBase}/saves/${appId}/${subdir}/${cleanRel}`;
   }
 
   // Canonical Steam Cloud filename key (preserves root tag for multi-root games)
   static buildCloudKey(rootName: string, relativePath: string): string {
     const normRoot = SteamUfsRoot.toSandboxSubdir(rootName);
-    const normRel = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
-    return `${normRoot}::${normRel}`;
+    return `${normRoot}::${SandboxPath.relative(relativePath)}`.toLowerCase();
+  }
+
+  static filenameKey(name: string): string {
+    return name.replace(/\\/g, '/').replace(/^%(gameinstall|appinstall)%\//i, '').toLowerCase();
   }
 
   static matchGlob(filename: string, pattern: string): boolean {
@@ -140,19 +158,23 @@ export class SteamCloudPlanner {
     const localMap = new Map<string, LocalSaveSnapshot>();
     for (let i = 0; i < localFiles.length; i++) {
       const lf = localFiles[i];
-      localMap.set(lf.cloudFilename.toLowerCase(), lf);
+      const key = SteamCloudPlanner.filenameKey(lf.cloudFilename);
+      if (localMap.has(key)) throw new Error('Ambiguous local save filename');
+      localMap.set(key, lf);
     }
 
     const remoteMap = new Map<string, CloudFileMeta>();
     for (let i = 0; i < remoteFiles.length; i++) {
       const rf = remoteFiles[i];
-      remoteMap.set(rf.filename.toLowerCase(), rf);
+      const key = SteamCloudPlanner.filenameKey(rf.filename);
+      if (rf.appId !== appId || remoteMap.has(key)) throw new Error('Ambiguous cloud save filename');
+      remoteMap.set(key, rf);
     }
 
     const toDownload: CloudFileMeta[] = [];
     const toUpload: LocalSaveSnapshot[] = [];
     const conflicts: CloudConflict[] = [];
-    let upToDateCount = 0;
+    const matchingFiles: LocalSaveSnapshot[] = [];
 
     const allKeys = new Set<string>();
     localMap.forEach((_v: LocalSaveSnapshot, k: string) => allKeys.add(k));
@@ -173,12 +195,12 @@ export class SteamCloudPlanner {
         const localSha = local.sha1Hex.toLowerCase();
         const remoteSha = remote.sha1Hex.toLowerCase();
 
-        if (localSha === remoteSha) {
-          upToDateCount++;
+        if (localSha.length > 0 && localSha === remoteSha) {
+          matchingFiles.push(local);
           return;
         }
 
-        if (base !== undefined) {
+        if (base !== undefined && base.sha1Hex.length > 0 && localSha.length > 0 && remoteSha.length > 0) {
           const baseSha = base.sha1Hex.toLowerCase();
           const localChanged = localSha !== baseSha;
           const remoteChanged = remoteSha !== baseSha;
@@ -197,7 +219,7 @@ export class SteamCloudPlanner {
             });
           }
         } else {
-          // No prior baseline and content differs -> surface conflict unless timestamps are identical
+          // No prior baseline and content differs -> surface conflict
           conflicts.push({
             cloudFilename: remote.filename,
             localFile: local,
@@ -213,7 +235,11 @@ export class SteamCloudPlanner {
       toDownload: toDownload,
       toUpload: toUpload,
       conflicts: conflicts,
-      upToDateCount: upToDateCount
+      upToDateCount: matchingFiles.length,
+      matchingFiles: matchingFiles,
+      localFiles: localFiles,
+      remoteFiles: remoteFiles,
+      accountKey: ''
     };
   }
 }

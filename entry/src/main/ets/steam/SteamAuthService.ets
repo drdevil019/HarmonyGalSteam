@@ -411,6 +411,7 @@ export class SteamAuthService {
     if (session.isDemoMode) {
       return session.accessToken;
     }
+    if (this.currentSession===null || session.steamId64!==this.currentSession.steamId64) throw new Error('Steam 账号已变更');
     const exp = SteamRsaHelper.extractJwtExp(session.accessToken);
     const nowSec = Math.floor(Date.now() / 1000);
     if (exp > 0 && exp - nowSec < 120) {
@@ -428,6 +429,7 @@ export class SteamAuthService {
     if (this.currentSession.isDemoMode) {
       return this.currentSession.accessToken;
     }
+    const owner=this.currentSession;
     const w = new ProtobufWriter();
     w.writeString(1, this.currentSession.refreshToken);
     w.writeFixed64(2, BigInt(this.currentSession.steamId64));
@@ -435,6 +437,7 @@ export class SteamAuthService {
 
     const respBytes = await this.postProtobuf(SteamEndpoints.AUTH_GENERATE_TOKEN, w.finish(), false);
     const fields = new ProtobufReader(respBytes).readAllFields();
+    if (owner!==this.currentSession) throw new Error('刷新期间账号已变更');
     const newAccess = ProtobufReader.findFirst(fields, 1)?.asString() ?? '';
     const newRefresh = ProtobufReader.findFirst(fields, 2)?.asString() ?? '';
     if (newAccess.length > 0) {

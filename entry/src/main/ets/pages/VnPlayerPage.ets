@@ -89,7 +89,12 @@ struct VnPlayerPage {
     const params = router.getParams() as VnPlayerParams | undefined;
     if (params !== undefined && params.gameJson !== undefined) {
       this.game = JSON.parse(params.gameJson) as SteamGame;
-      this.loadAndBootScenario(params.entryFile ?? '');
+      try {
+        this.loadAndBootScenario(params.entryFile ?? '');
+      } catch (err) {
+        promptAction.showToast({message:'无法载入实际剧本，当前引擎或资源不受支持'});
+        router.back();
+      }
     }
   }
 
@@ -98,10 +103,7 @@ struct VnPlayerPage {
     this.stopTypewriter();
     this.audio?.releaseAll();
     this.applyLandscape(false);
-    if (this.game !== null && this.prefs !== null && this.prefs.autoCloudSyncOnExit) {
-      const session = SteamAuthService.getInstance().getSession();
-      SaveBridgeManager.getInstance().syncNowIfEnabled(session, this.game.appId, this.game.ufsRules, true);
-    }
+
   }
 
   private applyLandscape(enable: boolean): void {
@@ -127,12 +129,12 @@ struct VnPlayerPage {
     }
     const ctx = getContext(this) as common.UIAbilityContext;
     this.resolver = new VnAssetResolver(this.game.appId, this.game.installPath, ctx.cacheDir);
-    this.galleryItems = this.resolver.listGalleryAssets();
+
 
     let scriptText = '';
     let scriptName = 'first.ks';
 
-    const discovered = this.resolver.discoverEntryScript(entryFile, this.game.zhName);
+    const discovered = this.resolver.discoverEntryScript(entryFile);
     if (discovered !== null) {
       scriptText = discovered.scriptText;
       scriptName = discovered.scriptName;
@@ -140,15 +142,11 @@ struct VnPlayerPage {
     }
 
     if (scriptText.trim().length === 0) {
-      try {
-        const rawBytes = ctx.resourceManager.getRawFileContentSync('sample_vn/9999001/first.ks');
-        scriptText = Utf8Codec.decode(rawBytes);
-        scriptName = 'first.ks';
-        this.visualSourceLabel = 'PC 原生内核 · 演示章';
-      } catch (err) {
-        Logger.warn('VnPlayer', `Rawfile load fallback: ${Logger.formatError(err)}`);
-        scriptText = `*start\n[bg storage="bg_shrine_autumn"]\n[bgm storage="bgm_shrine_autumn"]\n[chara_show name="murasame" slot="center" storage="chara_murasame"]\n【系统】「《${this.game.zhName}》已启动。」[p]\n[end]`;
+      if (this.game.appId!==9999001 || !this.game.installPath.startsWith('rawfile://')) {
+        throw new Error('未找到可执行的剧本');
       }
+      scriptText=Utf8Codec.decode(ctx.resourceManager.getRawFileContentSync('sample_vn/9999001/first.ks'));
+      this.visualSourceLabel='内置测试篇';
     }
 
     this.vm = new VnRuntimeVm(
@@ -394,7 +392,7 @@ struct VnPlayerPage {
     if (this.game === null) {
       return;
     }
-    this.saveSlots = SaveBridgeManager.getInstance().listVnSlots(this.game.appId, this.getPrimaryUfsRoot(), 12);
+    this.saveSlots = SaveBridgeManager.getInstance().listVnSlots(this.game.appId, this.getPrimaryUfsRoot(), 12, SteamAuthService.getInstance().getSession());
   }
 
   private async saveToSlot(slotId: number): Promise<void> {
@@ -411,24 +409,17 @@ struct VnPlayerPage {
       playtimeSeconds: Math.floor((Date.now() - this.startedAtMs) / 1000),
       sceneState: this.vm.exportSnapshot()
     };
-    SaveBridgeManager.getInstance().saveVnSlot(this.game.appId, slot, this.getPrimaryUfsRoot());
+    SaveBridgeManager.getInstance().saveVnSlot(this.game.appId, slot, this.getPrimaryUfsRoot(), SteamAuthService.getInstance().getSession());
     this.refreshSlots();
-    this.cloudSyncBadge = '☁ 同步中...';
-    const ok = await SaveBridgeManager.getInstance().syncNowIfEnabled(
-      SteamAuthService.getInstance().getSession(),
-      this.game.appId,
-      this.game.ufsRules,
-      this.prefs?.autoCloudSyncOnSave ?? true
-    );
-    this.cloudSyncBadge = ok ? '☁ 已同步' : '☁ 已本地保存';
-    promptAction.showToast({ message: `已保存至槽位 ${slotId + 1}${ok ? ' 并同步 Steam Cloud' : ''}` });
+    this.cloudSyncBadge='已本地保存';
+    promptAction.showToast({message:'已保存至本地槽位 '+(slotId+1)});
   }
 
   private loadFromSlot(slotId: number): void {
     if (this.game === null || this.vm === null) {
       return;
     }
-    const loaded = SaveBridgeManager.getInstance().loadVnSlot(this.game.appId, slotId, this.getPrimaryUfsRoot());
+    const loaded = SaveBridgeManager.getInstance().loadVnSlot(this.game.appId, slotId, this.getPrimaryUfsRoot(), SteamAuthService.getInstance().getSession());
     if (loaded === null) {
       promptAction.showToast({ message: `槽位 ${slotId + 1} 为空` });
       return;
@@ -653,6 +644,7 @@ struct VnPlayerPage {
             .backgroundColor('#AA1C2238')
             .fontColor('#DCE3FF')
             .onClick(() => {
+              if (this.resolver && !this.galleryItems.length) this.galleryItems=this.resolver.listGalleryAssets();
               this.showGalleryModal = true;
             })
 
@@ -824,7 +816,7 @@ struct VnPlayerPage {
         Stack({ alignContent: Alignment.Center }) {
           Column({ space: 10 }) {
             Row() {
-              Text(this.saveModalMode === 'save' ? '💾 存档位 (12 槽位 · 自动同步 Steam Cloud)' : '📂 读取存档 (12 槽位)')
+              Text(this.saveModalMode === 'save' ? '💾 存档位 (12 槽位 · 仅本机)' : '📂 读取存档 (12 槽位)')
                 .fontSize(15)
                 .fontWeight(FontWeight.Bold)
                 .fontColor('#FFFFFF')

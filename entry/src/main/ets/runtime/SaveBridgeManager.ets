@@ -22,24 +22,29 @@ export class SaveBridgeManager {
     this.sandboxFilesDir = filesDir;
   }
 
-  private resolveSlotPath(appId: number, slotId: number, rootName: string = 'GameInstall'): string {
+  private resolveSlotPath(appId: number, slotId: number, rootName: string = 'GameInstall',
+    session: SteamSession | null = null): string {
+    const account = SteamCloudPlanner.accountKey(session,appId);
+    const base = SteamCloudPlanner.accountBase(this.sandboxFilesDir,account);
     return SteamCloudPlanner.mapCloudPathToHarmonySandbox(
-      this.sandboxFilesDir,
+      account==='demo' ? base : base+'/player',
       appId,
       rootName,
       `savedata/slot_${slotId}.json`
     );
   }
 
-  saveVnSlot(appId: number, slot: VnSaveSlot, rootName: string = 'GameInstall'): string {
-    const target = this.resolveSlotPath(appId, slot.slotId, rootName);
+  saveVnSlot(appId: number, slot: VnSaveSlot, rootName: string = 'GameInstall',
+    session: SteamSession | null = null): string {
+    const target = this.resolveSlotPath(appId, slot.slotId, rootName, session);
     FileUtils.writeTextAtomic(target, JSON.stringify(slot, null, 2));
     Logger.info('SaveBridge', `Saved AppID=${appId} slot=${slot.slotId} -> ${target}`);
     return target;
   }
 
-  loadVnSlot(appId: number, slotId: number, rootName: string = 'GameInstall'): VnSaveSlot | null {
-    const target = this.resolveSlotPath(appId, slotId, rootName);
+  loadVnSlot(appId: number, slotId: number, rootName: string = 'GameInstall',
+    session: SteamSession | null = null): VnSaveSlot | null {
+    const target = this.resolveSlotPath(appId, slotId, rootName, session);
     if (!FileUtils.exists(target)) {
       return null;
     }
@@ -51,10 +56,11 @@ export class SaveBridgeManager {
     }
   }
 
-  listVnSlots(appId: number, rootName: string = 'GameInstall', maxSlots: number = 12): VnSaveSlot[] {
+  listVnSlots(appId: number, rootName: string = 'GameInstall', maxSlots: number = 12,
+    session: SteamSession | null = null): VnSaveSlot[] {
     const slots: VnSaveSlot[] = [];
     for (let id = 0; id < maxSlots; id++) {
-      const slot = this.loadVnSlot(appId, id, rootName);
+      const slot = this.loadVnSlot(appId, id, rootName, session);
       if (slot !== null) {
         slots.push(slot);
       }
@@ -62,10 +68,11 @@ export class SaveBridgeManager {
     return slots;
   }
 
-  saveWebStoragePayload(appId: number, key: string, content: string, rootName: string = 'GameInstall'): string {
+  saveWebStoragePayload(appId: number, key: string, content: string, rootName: string = 'GameInstall',
+    session: SteamSession | null = null): string {
     const safeKey = key.replace(/[^a-zA-Z0-9._-]/g, '_');
     const target = SteamCloudPlanner.mapCloudPathToHarmonySandbox(
-      this.sandboxFilesDir,
+      SteamCloudPlanner.accountBase(this.sandboxFilesDir, SteamCloudPlanner.accountKey(session, appId)),
       appId,
       rootName,
       `saves/${safeKey}.json`
@@ -74,10 +81,11 @@ export class SaveBridgeManager {
     return target;
   }
 
-  loadWebStoragePayload(appId: number, key: string, rootName: string = 'GameInstall'): string {
+  loadWebStoragePayload(appId: number, key: string, rootName: string = 'GameInstall',
+    session: SteamSession | null = null): string {
     const safeKey = key.replace(/[^a-zA-Z0-9._-]/g, '_');
     const target = SteamCloudPlanner.mapCloudPathToHarmonySandbox(
-      this.sandboxFilesDir,
+      SteamCloudPlanner.accountBase(this.sandboxFilesDir, SteamCloudPlanner.accountKey(session, appId)),
       appId,
       rootName,
       `saves/${safeKey}.json`
@@ -100,13 +108,11 @@ export class SaveBridgeManager {
     try {
       const cloud = SteamCloudSyncService.getInstance();
       const plan = await cloud.planSync(session, appId, rules);
-      if (plan.conflicts.length === 0 && (plan.toUpload.length > 0 || plan.toDownload.length > 0)) {
-        await cloud.executeSyncPlan(session, plan);
-        return true;
-      }
-      return plan.conflicts.length === 0;
+      if (plan.conflicts.length > 0) return false;
+      const result = await cloud.executeSyncPlan(session, plan);
+      return result.errors.length === 0 && result.conflictCount === 0;
     } catch (err) {
-      Logger.warn('SaveBridge', `Background auto-sync deferred for ${appId}: ${Logger.formatError(err)}`);
+      Logger.warn('SaveBridge', `Background auto-sync deferred for ${appId}: ${String(err)}`);
       return false;
     }
   }

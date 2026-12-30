@@ -182,6 +182,10 @@ export interface CloudSyncPlan {
   toUpload: LocalSaveSnapshot[];
   conflicts: CloudConflict[];
   upToDateCount: number;
+  localFiles: LocalSaveSnapshot[];
+  remoteFiles: CloudFileMeta[];
+  matchingFiles: LocalSaveSnapshot[];
+  accountKey: string;
 }
 
 export interface CloudSyncResult {

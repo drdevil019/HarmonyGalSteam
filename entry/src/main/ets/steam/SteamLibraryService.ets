@@ -2,7 +2,7 @@
 
 import { http } from '@kit.NetworkKit';
 import { KNOWN_STEAM_GALGAMES, KnownGalgameEntry, SteamEndpoints, VN_GENRE_KEYWORDS } from '../common/Constants';
-import { FileUtils } from '../common/FileUtils';
+import { FileUtils, LocalFileDescriptor } from '../common/FileUtils';
 import { Logger } from '../common/Logger';
 import { SteamAchievement, SteamGame, SteamSession } from '../model/SteamModels';
 import { SteamAuthService } from './SteamAuthService';
@@ -115,7 +115,13 @@ export class SteamLibraryService {
       return [false, '', 0];
     }
     const files = FileUtils.listFilesRecursive(gameDir);
-    if (files.length === 0) {
+    if (!FileUtils.exists(gameDir+'/.harmonygal_receipt.json')) {
+      // Keep previous user imports, but never advertise metadata or old generated samples.
+      if (FileUtils.exists(gameDir+'/.harmonygal_appinfo.vdf') ||
+        (FileUtils.exists(gameDir+'/manifest.json') && FileUtils.exists(gameDir+'/data/scenario/first.ks') &&
+         files.length<=2)) return [false,'',0];
+    }
+    if (!files.some((item: LocalFileDescriptor) => !item.relativePath.startsWith('.harmonygal_') && !item.relativePath.endsWith('.dlpart') && item.size>0)) {
       return [false, '', 0];
     }
     let totalSize = 0;

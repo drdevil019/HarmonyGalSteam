@@ -34,14 +34,14 @@
    ```
 2. 在 App 内开启 `preferExternalSoPlugin` 并指定路径即可通过 `dlopen` 挂载。
 
-### 2. 如何使用 PC Companion 游玩 Key 社（Siglus）/ Unity Windows 作品？
+### 2. 如何检查 PC Companion 的连接？
 1. 在安装有 Steam 的 Windows 电脑上运行：
    ```bash
    python companion/harmony_gal_companion.py --port 8765
    ```
 2. 确保手机与电脑处于同一 Wi-Fi 局域网（或 Tailscale/ZeroTier 组网）。
 3. 在鸿蒙 App「设置 → PC Companion」填入 `http://<电脑局域网IP>:8765` 并点击「测试连接 Companion」。
-4. 连接成功后可拉取转码剧本包或桥接运行，同时存档依然由手机端 Steam Cloud 引擎双向同步。
+4. 配对成功仅表示辅助服务可访问，不能证明 Windows 游戏能在手机本地执行。离线游戏安装和验证见 [本地运行](OFFLINE.md)。
 
 ### 3. Steam 扫码 / 登录网络提示超时怎么办？
 Steam `api.steampowered.com` 与 CM WebSocket (`wss://cmp1-*.steamserver.net:443`) 在部分直连网络可能波动，确保手机网络可正常访问 Steam 社区/WebAPI；如仅想先测试鸿蒙端引擎与存档功能，可在登录页底部点击 **「跳过登录 · 进入离线沙盒体验」** 立即游玩内置测试篇。

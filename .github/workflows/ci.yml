@@ -24,7 +24,12 @@ jobs:
           python-version: '3.12'
 
       - name: Run ArkTS Core Protocol & VN Engine Tests
-        run: node tests/run_all_tests.mjs
+        run: python tests/test_package.py
+
+      - name: Play all story paths from the offline ZIP
+        run: |
+          node tests/play_node.mjs
+          python tests/play_browser.py
 
       - name: Run Binary Archive (XP3 / RPA-3.0 / NSA) & Companion Tests
         run: python tests/test_archives.py
