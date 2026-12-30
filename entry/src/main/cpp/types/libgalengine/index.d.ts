@@ -51,3 +51,25 @@ export const decodeNscriptDat: (nscriptBytes: ArrayBuffer) => string;
 export const decodeTextAuto: (rawTextBytes: ArrayBuffer) => string;
 
 export const inspectPeExecutable: (exePath: string) => string;
+
+export const parseRpycScenario: (rpycBytes: ArrayBuffer) => string;
+
+export const computeSteamAdler32: (data: ArrayBuffer) => number;
+
+export const installCrashGuard: (filesDir: string) => void;
+
+export const readLastCrashReport: (filesDir: string) => string;
+
+export const statFileSize: (filePath: string) => number;
+
+export const probeExecMemCapability: () => string;
+
+export const launchBox64ForkChild: (
+  box64SoPath: string,
+  targetElf: string,
+  argsJoined: string,
+  envJoined: string,
+  workDir: string
+) => string;
+
+export const clearArchiveCache: () => void;

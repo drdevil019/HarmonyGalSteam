@@ -16,25 +16,28 @@
    - 同步已购游戏库（`IPlayerService/GetOwnedGames`）、Galgame / 视觉小说智能识别筛选、游戏时长、封面与 Steam 成就（`ISteamUserStats`）。
    - 内置 **离线体验沙盒模式** 与两款内置可游玩测试作品（Kirikiri KAG3 原生渲染篇 + ArkWeb HTML5 星光咖啡馆），无需配置即可验收全链路。
 
-2. **SteamPipe Depot 游戏本体下载到手机**
-   - 内置 **Steam CM WebSocket 客户端**（`PROTO_MASK = 0x80000000` 帧封装、`ClientLogon`、心跳、`PICSProductInfo` VDF 解析、`ClientGetDepotDecryptionKey`）。
-   - 完整实现 **Depot Binary Manifest 解析器**（`0x71F617D0` / `0x1F4812BE` / `0x1B81B817` / `0x32C415AB`）。
-   - C++17 NAPI 原生层内建 **FIPS-197 AES-256（Steam 加密 IV + CBC 解密）+ Zlib/Gzip/ZIP 解压 + SHA-1 校验**，支持断点续传、后台传输与多并发分片下载，直接写入纯血鸿蒙沙盒 `filesDir/games/<appId>/`。
+2. **SteamPipe Depot 正版直下引擎（借鉴 `SteamDepot` / `StS2-Launcher`）**
+   - 内置 **Steam CM WebSocket 客户端**（`PROTO_MASK = 0x80000000` 帧封装、`ClientLogon`、心跳、`PICSProductInfo` VDF 解析、`ClientGetDepotDecryptionKey`、共享 `depotfromapp` 支持）。
+   - 完整实现 **Depot Binary Manifest 解析器**（`0x71F617D0` / `0x1F4812BE` / `0x1B81B817` / `0x32C415AB`），支持 **主页 `#AppID` 直连下载**、**「🔍 查正版源」分支/Depot 预览** 与 **「✅ 校验」文件完整性检查**。
+   - C++17 NAPI 原生层内建 **FIPS-197 AES-256 + 官方 Meta Zstd v1.5.6（Valve `VSZa`）+ LZMA1（`VZ`）+ ZIP（`PK`）+ Steam 0-seed Adler32 + 流式 SHA-1**，支持 **中国大陆高速 SteamCache 节点优选（上海/北京/香港/东京）+ 跨区容灾 + 4 路并发分片 + 断点续传校验**。
 
 3. **Steam Cloud（UFS）双向云存档同步**
    - 自动解析游戏 `appinfo` 中的 `ufs.savefiles` 路径规则（`WinAppDataRoaming`、`WinMyDocuments`、`WinAppDataLocal`、`GameInstall` 等）并映射至纯血鸿蒙虚拟化存档沙盒目录。
    - 通过 `ICloudService`（`EnumerateUserFiles` / `ClientFileDownload` / `ClientBeginFileUpload` → HTTP PUT → `ClientCommitFileUpload`）实现**手机端与 PC 端无缝接力存档**。
    - 内置 **三方对比（3-Way Diff）冲突检测引擎** 与 **覆盖前自动本地防丢档快照**（`snapshots/<appId>/<timestamp>/`），支持冲突时自由选择「使用云端」「上传本地」或「双份保留」。
 
-4. **多引擎 Galgame 自适应游玩核心（混合引擎全覆盖）**
+4. **多引擎本地 Galgame 核心 & 防闪退架构（借鉴 `HSL` / `WineHua` / `HarmonyBox`）**
+   - **原生防闪退守护 (`CrashGuard`)**：捕获致命信号输出 `crash.txt` + HiLog、seccomp `SIGSYS` `ENOSYS` 模拟、ArkTS 全局 `errorManager` 兜底、C++ 64 位 `statFileSize()` 绕过鸿蒙 ArkTS `fs.statSync` ≥1 GiB 限制、线程安全 **LRU 档案索引缓存** 与 **200 MB 磁盘缓存上限**。
+   - **本机硬件内核探针 (`probeExecMemCapability`)**：实时安全探测本机匿名 `RWX` / `RW→RX` 执行与 `fork()` 支持状态；支持一键唤起本机 `WineHua`、本地 `fork + dlopen` Box64 运行时通道，以及 USB/局域网 `WinContainer` 全屏交互桌面。
 
-| Galgame 引擎类别 | 典型作品 / 文件特征 | 纯血鸿蒙运行方式 | 云存档同步 |
+| Galgame 引擎类别 | 典型作品 / 文件特征 | 纯血鸿蒙本地运行方式 | 云存档同步 |
 | :--- | :--- | :--- | :--- |
 | **TyranoBuilder / RPG Maker MV & MZ / WebGAL / HTML5** | `tyrano/`, `rpg_core.js`, `index.html` | **ArkWeb 本地沙盒拦截引擎**（100% 满帧原生运行 + JS `HarmonySteamBridge`） | ✅ 全自动双向 |
-| **Kirikiri2 / KirikiriZ（吉里吉里）** | `.xp3`, `.ks`（柚子社千恋万花/魔女的夜宴、ATRI 等） | **C++17 NAPI XP3 解包器 + KAG3 解释器 + GLES3 `XComponent`**（支持热加载 `libkrkrsdl3.so`） | ✅ 全自动双向 |
-| **Ren'Py** | `.rpa`（RPA-3.0/2.0）, `.rpy`（心跳文学部等） | **C++17 NAPI RPA 轻量安全 Pickle VM 解包 + Ren'Py 脚本内核**（支持热加载 `librenpy_ohos.so`） | ✅ 全自动双向 |
-| **ONScripter / NScripter** | `.nsa`, `.sar`, `0.txt`, `nscript.dat` | **C++17 NAPI NSA/LZSS 解包 + ONScripter 脚本内核** | ✅ 全自动双向 |
-| **Key / SiglusEngine / Unity Windows / 加密 Windows `.exe`** | `SiglusEngine.exe`, `Scene.pck`, `UnityPlayer.dll` | **PC Companion 局域网伴侣桥接**（`companion/harmony_gal_companion.py`）+ **外部 `.so` 兼容层插件接口** | ✅ 手机直连同步 |
+| **Kirikiri2 / KirikiriZ（吉里吉里）** | `.xp3`, `.ks`, `.scn`/`.psb`, `.tlg`（千恋万花/魔女的夜宴/NEKOPARA） | **C++17 缓存式多段 XP3 + TLG5/TLG6 图像解码 + KrkrZ PSB/KAG3 原生核心** | ✅ 全自动双向 |
+| **Ren'Py** | `.rpa`（2.0/3.0）, `.rpy`, **`.rpyc`**（心跳文学部等） | **C++17 RPA 解包 + 编译版 `.rpyc` AST 原生反编译 + Ren'Py 剧本核心** | ✅ 全自动双向 |
+| **Artemis Engine** | `.pfs`（pf8 SHA-1/pf6）, **`.ast`**（*ATRI* / *GINKA* / *9-nine-*） | **C++17 PFS 解包 + Artemis `.ast` Lua 剧本原生核心** | ✅ 全自动双向 |
+| **ONScripter / BGI** | `.nsa`, `.sar`, `nscript.dat`, `.arc` | **C++17 NSA/LZSS & BGI ARC 解包 + 原生剧本核心** | ✅ 全自动双向 |
+| **Key / SiglusEngine / Unity Windows / 加密 Windows `.exe`** | `SiglusEngine.exe`, `Scene.pck`, `UnityPlayer.dll` | **本机 Box64+Wine / WineHua 唤起**（支持 RW→RX 机型）或 **USB/局域网 WinContainer 桌面** | ✅ 手机直连同步 |
 
 ---
 

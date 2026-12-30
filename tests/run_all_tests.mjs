@@ -312,9 +312,12 @@ await test('SteamCloudPlanner 3-way sync accurately classifies upload, download,
   assert.equal(mapped, '/data/storage/el2/base/files/saves/1144400/win_appdata_roaming/yuzusoft/save01.ksd');
 });
 
-await test('EngineDetector classifies Kirikiri, RenPy, ONScripter, Tyrano, RPGM, WebGAL, Siglus & Unity', () => {
+await test('EngineDetector classifies Kirikiri, RenPy, Artemis, BGI, ONScripter, Tyrano, RPGM, WebGAL, Siglus & Unity', () => {
   assert.equal(EngineDetector.detectFromFileList(['data.xp3', 'senren.exe']).engineType, GalEngineType.KIRIKIRI);
   assert.equal(EngineDetector.detectFromFileList(['game/archive.rpa', 'renpy/main.py']).engineType, GalEngineType.RENPY);
+  assert.equal(EngineDetector.detectFromFileList(['game/script.rpyc']).engineType, GalEngineType.RENPY);
+  assert.equal(EngineDetector.detectFromFileList(['root.pfs', 'script/01.ast']).engineType, GalEngineType.ARTEMIS);
+  assert.equal(EngineDetector.detectFromFileList(['sysgrp.arc', 'bgi.exe']).engineType, GalEngineType.BGI);
   assert.equal(EngineDetector.detectFromFileList(['arc.nsa', 'nscript.dat']).engineType, GalEngineType.ONSCRIPTER);
   assert.equal(EngineDetector.detectFromFileList(['index.html', 'tyrano/tyrano.js']).engineType, GalEngineType.TYRANO);
   assert.equal(EngineDetector.detectFromFileList(['www/index.html', 'www/js/rpg_core.js']).engineType, GalEngineType.RPGMAKER_MV_MZ);
@@ -389,6 +392,36 @@ label left_branch:
   assert.equal(osState.activeChoices[0].targetLabel, 'fin');
   osState = onsVm.selectChoice(0);
   assert.equal(osState.dialogueText, 'Done!');
+
+  // 4. Artemis Engine .ast Lua scenario (ATRI / GINKA / 9-nine-)
+  const ast = `
+ast = {
+  block_00000 = {
+    {"bg", file="bg_sea_station"},
+    {"bgm", file="bgm_atri_theme"},
+    {"fg", ch="atri", file="atri_smile", mx=0},
+    {"vo", file="vo_atri_001"},
+    text = {
+      cn = {
+        name = { "亚托莉" },
+        "我是高性能的！纯血鸿蒙本地已原生解析 Artemis .ast 剧本！",
+      },
+      ja = {
+        name = { "アトリ" },
+        "高性能ですから！",
+      },
+    },
+  },
+}
+`;
+  const astVm = new VnRuntimeVm(1230140, '01_01.ast', ast);
+  const asState = astVm.step();
+  assert.equal(asState.backgroundAsset, 'bg_sea_station');
+  assert.equal(asState.bgmAsset, 'bgm_atri_theme');
+  assert.equal(asState.centerSprite, 'atri_smile');
+  assert.equal(asState.voiceAsset, 'vo_atri_001');
+  assert.equal(asState.speaker, '亚托莉');
+  assert.equal(asState.dialogueText.includes('高性能'), true);
 });
 
 fs.rmSync(tmpDir, { recursive: true, force: true });

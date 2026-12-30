@@ -4,6 +4,7 @@ export class SteamEndpoints {
   static readonly WEB_API_BASE: string = 'https://api.steampowered.com';
   static readonly STORE_API_BASE: string = 'https://store.steampowered.com/api';
   static readonly CDN_FALLBACK_HOST: string = 'https://cache1-hkg1.steamcontent.com';
+  static readonly CDN_USER_AGENT: string = 'Valve/Steam HTTP Client 1.0';
 
   // Modern IAuthenticationService (Protobuf over HTTPS)
   static readonly AUTH_GET_RSA_KEY: string =
@@ -162,7 +163,7 @@ export const KNOWN_STEAM_GALGAMES: KnownGalgameEntry[] = [
     title: 'ATRI -My Dear Moments-',
     zhTitle: 'ATRI -My Dear Moments-',
     developer: 'Frontwing / Makura',
-    engineHint: 'kirikiri',
+    engineHint: 'artemis',
     defaultUfsRoot: 'WinMyDocuments',
     defaultSavePattern: 'ATRI/*',
     cloudSupported: true
@@ -172,7 +173,7 @@ export const KNOWN_STEAM_GALGAMES: KnownGalgameEntry[] = [
     title: 'GINKA',
     zhTitle: 'GINKA',
     developer: 'Frontwing',
-    engineHint: 'kirikiri',
+    engineHint: 'artemis',
     defaultUfsRoot: 'WinMyDocuments',
     defaultSavePattern: 'GINKA/*',
     cloudSupported: true
@@ -291,6 +292,20 @@ export const VN_GENRE_KEYWORDS: string[] = [
   '恋爱模拟'
 ];
 
+export interface SteamDownloadRegionOption {
+  cellId: number;
+  label: string;
+}
+
+export const STEAM_DOWNLOAD_REGIONS: SteamDownloadRegionOption[] = [
+  { cellId: 0, label: '自动优选' },
+  { cellId: 32, label: '中国·上海' },
+  { cellId: 33, label: '中国·北京' },
+  { cellId: 108, label: '中国·香港' },
+  { cellId: 52, label: '日本·东京' },
+  { cellId: 1, label: '全球节点' }
+];
+
 export class AppStorageKeys {
   static readonly SESSION: string = 'steam_session';
   static readonly LIBRARY: string = 'steam_library';
@@ -298,4 +313,6 @@ export class AppStorageKeys {
   static readonly CLOUD_STATUS_MAP: string = 'cloud_status_map';
   static readonly RUNTIME_PREFS: string = 'runtime_prefs';
   static readonly COMPANION_CONFIG: string = 'companion_config';
+  static readonly DOWNLOAD_CELL_ID: string = 'download_cell_id';
+  static readonly EXEC_MEM_PROBE: string = 'exec_mem_probe';
 }

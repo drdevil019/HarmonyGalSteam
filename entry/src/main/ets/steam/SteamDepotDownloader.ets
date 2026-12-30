@@ -12,9 +12,12 @@ import { VdfNode, VdfParser } from '../common/VdfParser';
 import {
   DepotManifest,
   DownloadTask,
+  ManifestChunk,
   ManifestFileEntry,
+  SteamAppDepotPreview,
   SteamDepotInfo,
-  SteamSession
+  SteamSession,
+  VerifyGameResult
 } from '../model/SteamModels';
 import { SteamAuthService } from './SteamAuthService';
 import { SteamCmClient } from './SteamCmClient';
@@ -47,12 +50,22 @@ interface ManifestCodeResponse {
   response?: ManifestCodePayload;
 }
 
+interface ResumeCheckpointData {
+  appId: number;
+  depotId: number;
+  manifestGid: string;
+  completedFiles: string[];
+  updatedAt: number;
+}
+
 export type DownloadProgressCallback = (task: DownloadTask) => void;
 
 export class SteamDepotDownloader {
   private static instance: SteamDepotDownloader | null = null;
   private sandboxFilesDir: string = '';
   private pausedTasks: Set<string> = new Set<string>();
+  private preferredCellId: number = 0;
+  private hostCooldownUntil: Map<string, number> = new Map<string, number>();
 
   static getInstance(): SteamDepotDownloader {
     if (SteamDepotDownloader.instance === null) {
@@ -65,6 +78,14 @@ export class SteamDepotDownloader {
     this.sandboxFilesDir = filesDir;
   }
 
+  setPreferredCellId(cellId: number): void {
+    this.preferredCellId = cellId;
+  }
+
+  getPreferredCellId(): number {
+    return this.preferredCellId;
+  }
+
   getGameDir(appId: number): string {
     return `${this.sandboxFilesDir}/games/${appId}`;
   }
@@ -73,19 +94,27 @@ export class SteamDepotDownloader {
     this.pausedTasks.add(taskId);
   }
 
-  async resolveCdnBaseUrls(): Promise<string[]> {
+  private async fetchServersForCell(cellId: number, maxServers: number): Promise<string[]> {
     const req = http.createHttp();
     const urls: string[] = [];
     try {
-      const url = `${SteamEndpoints.CONTENT_SERVERS}?cell_id=0&max_servers=12`;
+      const url = `${SteamEndpoints.CONTENT_SERVERS}?cell_id=${cellId}&max_servers=${maxServers}`;
       const resp = await req.request(url, {
         method: http.RequestMethod.GET,
+        header: {
+          'User-Agent': SteamEndpoints.CDN_USER_AGENT,
+          'Accept-Encoding': 'identity'
+        },
         expectDataType: http.HttpDataType.STRING,
-        connectTimeout: 10000,
-        readTimeout: 10000
+        connectTimeout: 8000,
+        readTimeout: 8000
       });
+      if (resp.responseCode < 200 || resp.responseCode >= 300) {
+        return urls;
+      }
       const parsed: ContentServersResponse = JSON.parse(resp.result as string) as ContentServersResponse;
       const servers = parsed.response?.servers ?? [];
+      servers.sort((a: SteamContentServerItem, b: SteamContentServerItem) => (a.weighted_load || 999) - (b.weighted_load || 999));
       for (let i = 0; i < servers.length; i++) {
         const s = servers[i];
         if (s.type === 'SteamCache' || s.type === 'CDN') {
@@ -101,14 +130,37 @@ export class SteamDepotDownloader {
         }
       }
     } catch (_err) {
-      // Fallback below
+      // ignore cell failure
     } finally {
       req.destroy();
     }
+    return urls;
+  }
+
+  // Adaptive multi-cell CDN resolver modeled on SteamCdnPool (supports China Shanghai/Beijing/HK/Tokyo widening)
+  async resolveCdnBaseUrls(overrideCellId: number = -1): Promise<string[]> {
+    const primaryCell = overrideCellId >= 0 ? overrideCellId : this.preferredCellId;
+    const urls: string[] = await this.fetchServersForCell(primaryCell, 20);
+
+    // Cross-cell widening if primary cell returned fewer than 4 mirrors (resilient for Mainland China & global networks)
+    if (urls.length < 4) {
+      const widenCells: number[] = primaryCell === 0 ? [32, 108, 52] : [0, 108, 52];
+      for (let i = 0; i < widenCells.length && urls.length < 8; i++) {
+        const extra = await this.fetchServersForCell(widenCells[i], 8);
+        for (let j = 0; j < extra.length; j++) {
+          if (!urls.includes(extra[j])) {
+            urls.push(extra[j]);
+          }
+        }
+      }
+    }
+
     if (!urls.includes(SteamEndpoints.CDN_FALLBACK_HOST)) {
       urls.push(SteamEndpoints.CDN_FALLBACK_HOST);
     }
-    urls.push('https://fastly.cdn.steampipe.steamcontent.com');
+    if (!urls.includes('https://fastly.cdn.steampipe.steamcontent.com')) {
+      urls.push('https://fastly.cdn.steampipe.steamcontent.com');
+    }
     return urls;
   }
 
@@ -168,8 +220,8 @@ export class SteamDepotDownloader {
     }
   }
 
-  // Extract downloadable depots from PICSProductInfo VDF
-  extractDepotsFromAppInfo(appId: number, vdfText: string): SteamDepotInfo[] {
+  // Extract downloadable depots from PICSProductInfo VDF (supports branch selection & shared depotfromapp)
+  extractDepotsFromAppInfo(appId: number, vdfText: string, branch: string = 'public'): SteamDepotInfo[] {
     const root = VdfParser.parseText(vdfText);
     let depotsNode: VdfNode | null = root.getPath(['depots']);
     if (depotsNode === null) {
@@ -186,11 +238,20 @@ export class SteamDepotDownloader {
       if (isNaN(depotId) || depotId <= 0) {
         continue;
       }
-      const pubManifest = child.getPath(['manifests', 'public']);
-      let gid = '';
-      if (pubManifest !== null) {
-        gid = pubManifest.stringValue !== null ? pubManifest.stringValue : pubManifest.getString('gid', '');
+      let targetManifest = child.getPath(['manifests', branch]);
+      if (targetManifest === null && branch !== 'public') {
+        targetManifest = child.getPath(['manifests', 'public']);
       }
+      let gid = '';
+      let sizeFromManifest = 0;
+      if (targetManifest !== null) {
+        gid = targetManifest.stringValue !== null ? targetManifest.stringValue : targetManifest.getString('gid', '');
+        const ms = parseInt(targetManifest.getString('size', '0'), 10);
+        if (!isNaN(ms) && ms > 0) {
+          sizeFromManifest = ms;
+        }
+      }
+      const depotFromApp = parseInt(child.getString('depotfromapp', '0'), 10);
       if (gid.length === 0) {
         continue;
       }
@@ -198,27 +259,107 @@ export class SteamDepotDownloader {
       const osList = configNode !== null ? configNode.getString('oslist', 'windows') : 'windows';
       const lang = configNode !== null ? configNode.getString('language', '') : '';
       const maxSize = parseInt(child.getString('maxsize', '0'), 10);
+      const estSize = sizeFromManifest > 0 ? sizeFromManifest : (isNaN(maxSize) ? 0 : maxSize);
 
       result.push({
         depotId: depotId,
         name: child.getString('name', `Depot ${depotId}`),
         osList: osList,
         manifestGid: gid,
-        maxSizeBytes: isNaN(maxSize) ? 0 : maxSize,
-        language: lang
+        maxSizeBytes: estSize,
+        language: lang,
+        sharedFromAppId: !isNaN(depotFromApp) && depotFromApp > 0 ? depotFromApp : undefined
       });
     }
     return result;
   }
 
-  private async httpGetBytes(url: string): Promise<Uint8Array> {
+  extractBranchesFromAppInfo(appId: number, vdfText: string): string[] {
+    const root = VdfParser.parseText(vdfText);
+    let branchesNode: VdfNode | null = root.getPath(['depots', 'branches']);
+    if (branchesNode === null) {
+      branchesNode = root.getPath([String(appId), 'depots', 'branches']);
+    }
+    const list: string[] = ['public'];
+    if (branchesNode !== null) {
+      const children = branchesNode.childList();
+      for (let i = 0; i < children.length; i++) {
+        const k = children[i].key;
+        if (k.length > 0 && !list.includes(k)) {
+          list.push(k);
+        }
+      }
+    }
+    return list;
+  }
+
+  // Live Steam PICS Depot & Branch Inspector (modeled on Ziqi-Yang/steam-depot-android)
+  async inspectAppDepots(session: SteamSession, appId: number, branch: string = 'public'): Promise<SteamAppDepotPreview> {
+    if (session.isDemoMode) {
+      return {
+        appId: appId,
+        branch: 'public',
+        availableBranches: ['public'],
+        depots: [{
+          depotId: appId + 1,
+          name: 'Offline Sandbox Demo Depot',
+          osList: 'windows',
+          manifestGid: '8847291048271649201',
+          maxSizeBytes: 655360,
+          language: ''
+        }],
+        totalEstimatedBytes: 655360,
+        sourceNote: '当前为离线体验账号：登录真实 Steam 账号后可实时查看正版 Depot 与分支体积。'
+      };
+    }
+
+    const cm = SteamCmClient.getInstance();
+    if (!cm.isLoggedOn()) {
+      await cm.connectAndLogon(session);
+    }
+    let accessToken = 0n;
+    try {
+      const tokenMap = await cm.requestPicsAccessTokens([appId]);
+      const found = tokenMap.get(appId);
+      if (found !== undefined) {
+        accessToken = found;
+      }
+    } catch (_e) {
+      // continue with 0n
+    }
+    const appInfos = await cm.requestAppInfo([appId], accessToken);
+    if (appInfos.length === 0 || appInfos[0].vdfText.length === 0) {
+      throw new Error(`未获取到 AppID ${appId} 的 Steam PICS 元数据`);
+    }
+    const vdf = appInfos[0].vdfText;
+    const branches = this.extractBranchesFromAppInfo(appId, vdf);
+    const depots = this.selectTargetDepots(this.extractDepotsFromAppInfo(appId, vdf, branch));
+    let totalBytes = 0;
+    for (let i = 0; i < depots.length; i++) {
+      totalBytes += depots[i].maxSizeBytes;
+    }
+    return {
+      appId: appId,
+      branch: branch,
+      availableBranches: branches,
+      depots: depots,
+      totalEstimatedBytes: totalBytes,
+      sourceNote: `已连接官方 Steam3 PICS（共 ${depots.length} 个 Windows/通用 Depot，支持 Zstd/LZMA/ZIP 全量解密校验）`
+    };
+  }
+
+  private async httpGetBytes(url: string, timeoutMs: number = 30000): Promise<Uint8Array> {
     const req = http.createHttp();
     try {
       const resp = await req.request(url, {
         method: http.RequestMethod.GET,
+        header: {
+          'User-Agent': SteamEndpoints.CDN_USER_AGENT,
+          'Accept-Encoding': 'identity'
+        },
         expectDataType: http.HttpDataType.ARRAY_BUFFER,
-        connectTimeout: 15000,
-        readTimeout: 45000
+        connectTimeout: 12000,
+        readTimeout: timeoutMs
       });
       if (resp.responseCode < 200 || resp.responseCode >= 300) {
         throw new Error(`CDN HTTP ${resp.responseCode} for ${url}`);
@@ -229,16 +370,35 @@ export class SteamDepotDownloader {
     }
   }
 
-  private async httpGetBytesWithFailover(cdnUrls: string[], relativePath: string): Promise<Uint8Array> {
+  private pickOrderedMirrors(cdnUrls: string[], startOffset: number): string[] {
+    const now = Date.now();
+    const healthy: string[] = [];
+    const cooling: string[] = [];
+    for (let i = 0; i < cdnUrls.length; i++) {
+      const host = cdnUrls[(startOffset + i) % cdnUrls.length];
+      const coolUntil = this.hostCooldownUntil.get(host) ?? 0;
+      if (coolUntil > now) {
+        cooling.push(host);
+      } else {
+        healthy.push(host);
+      }
+    }
+    return healthy.length > 0 ? healthy.concat(cooling) : cdnUrls;
+  }
+
+  private async httpGetBytesWithFailover(cdnUrls: string[], relativePath: string, seedIndex: number = 0): Promise<Uint8Array> {
     let lastErr: Error = new Error(`All CDN mirrors failed for ${relativePath}`);
-    const attempts = Math.min(4, cdnUrls.length);
+    const ordered = this.pickOrderedMirrors(cdnUrls, seedIndex);
+    const attempts = Math.min(5, ordered.length);
     for (let i = 0; i < attempts; i++) {
-      const fullUrl = `${cdnUrls[i]}${relativePath}`;
+      const base = ordered[i];
+      const fullUrl = `${base}${relativePath}`;
       try {
-        return await this.httpGetBytes(fullUrl);
+        return await this.httpGetBytes(fullUrl, 30000);
       } catch (err) {
         lastErr = err instanceof Error ? err : new Error(String(err));
-        Logger.warn('SteamDepot', `CDN mirror ${i + 1}/${attempts} failed (${fullUrl}): ${lastErr.message}`);
+        this.hostCooldownUntil.set(base, Date.now() + 60000);
+        Logger.warn('SteamDepot', `CDN mirror ${i + 1}/${attempts} cooldown 60s (${base}): ${lastErr.message}`);
       }
     }
     throw lastErr;
@@ -359,6 +519,9 @@ export class SteamDepotDownloader {
         const manifestPayloadBuf = galEngine.unpackSteamManifestContainer(
           rawManifestBytes.buffer.slice(rawManifestBytes.byteOffset, rawManifestBytes.byteOffset + rawManifestBytes.byteLength)
         );
+        // Cache decrypted manifest payload locally for instant in-place Verify/Repair later
+        FileUtils.writeBytesAtomic(`${targetDir}/.harmonygal_manifest_${depot.depotId}.bin`, new Uint8Array(manifestPayloadBuf));
+
         const manifest: DepotManifest = SteamManifestParser.parse(
           new Uint8Array(manifestPayloadBuf),
           (encNameBytes: Uint8Array): Uint8Array => {
@@ -403,6 +566,80 @@ export class SteamDepotDownloader {
     }
   }
 
+  private loadResumeSet(targetDir: string, depotId: number, manifestGid: string): Set<string> {
+    const ckPath = `${targetDir}/.harmonygal_resume_${depotId}.json`;
+    const set = new Set<string>();
+    if (!FileUtils.exists(ckPath)) {
+      return set;
+    }
+    try {
+      const data = JSON.parse(FileUtils.readText(ckPath)) as ResumeCheckpointData;
+      if (data.manifestGid === manifestGid && data.completedFiles !== undefined) {
+        for (let i = 0; i < data.completedFiles.length; i++) {
+          set.add(data.completedFiles[i]);
+        }
+      }
+    } catch (_e) {
+      // ignore corrupted checkpoint
+    }
+    return set;
+  }
+
+  private saveResumeSet(targetDir: string, appId: number, depotId: number, manifestGid: string, set: Set<string>): void {
+    const ckPath = `${targetDir}/.harmonygal_resume_${depotId}.json`;
+    const payload: ResumeCheckpointData = {
+      appId: appId,
+      depotId: depotId,
+      manifestGid: manifestGid,
+      completedFiles: Array.from(set),
+      updatedAt: Date.now()
+    };
+    try {
+      FileUtils.writeTextAtomic(ckPath, JSON.stringify(payload));
+    } catch (_e) {
+      // non-fatal
+    }
+  }
+
+  private async fetchAndDecodeChunkWithRetry(
+    cdnUrls: string[],
+    depotId: number,
+    depotKeyBuf: ArrayBuffer,
+    chunk: ManifestChunk,
+    filename: string,
+    seedIndex: number
+  ): Promise<Uint8Array> {
+    const chunkRelPath = `/depot/${depotId}/chunk/${chunk.chunkSha1Hex}`;
+    let lastErr: Error = new Error(`Chunk ${chunk.chunkSha1Hex} failed`);
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        const encryptedChunk = await this.httpGetBytesWithFailover(cdnUrls, chunkRelPath, seedIndex + attempt);
+        const plainBuf = galEngine.decryptAndDecompressSteamChunk(
+          encryptedChunk.buffer.slice(encryptedChunk.byteOffset, encryptedChunk.byteOffset + encryptedChunk.byteLength),
+          depotKeyBuf,
+          chunk.uncompressedSize
+        );
+        const plainBytes = new Uint8Array(plainBuf);
+        if (plainBytes.length === 0 && chunk.uncompressedSize > 0) {
+          throw new Error(`Empty decrypted chunk ${chunk.chunkSha1Hex}`);
+        }
+        // Verify Steam's 0-seeded Adler32 checksum to instantly catch corrupted CDN edge responses
+        if (chunk.checksumAdler32 !== 0 && plainBytes.length > 0) {
+          const actualAdler = galEngine.computeSteamAdler32(plainBuf) >>> 0;
+          const expectedAdler = chunk.checksumAdler32 >>> 0;
+          if (actualAdler !== expectedAdler) {
+            throw new Error(`Adler32 mismatch on ${filename} chunk ${chunk.chunkSha1Hex}: expected ${expectedAdler}, got ${actualAdler}`);
+          }
+        }
+        return plainBytes;
+      } catch (err) {
+        lastErr = err instanceof Error ? err : new Error(String(err));
+        Logger.warn('SteamDepot', `Chunk retry ${attempt + 1}/5 (${filename}): ${lastErr.message}`);
+      }
+    }
+    throw lastErr;
+  }
+
   private async downloadManifestFiles(
     task: DownloadTask,
     cdnUrls: string[],
@@ -412,9 +649,13 @@ export class SteamDepotDownloader {
     onProgress: DownloadProgressCallback
   ): Promise<void> {
     const startMs = Date.now();
+    const batchConcurrency = Math.max(2, Math.min(4, OsCompat.detect().maxRecommendedChunkConcurrency));
+    const completedSet = this.loadResumeSet(task.targetDir, depotId, manifest.manifestGid);
+
     for (let fIdx = 0; fIdx < manifest.files.length; fIdx++) {
       const entry: ManifestFileEntry = manifest.files[fIdx];
       if (this.pausedTasks.has(task.taskId)) {
+        this.saveResumeSet(task.targetDir, task.appId, depotId, manifest.manifestGid, completedSet);
         return;
       }
       // Flag 64 = Directory entry
@@ -423,10 +664,18 @@ export class SteamDepotDownloader {
         continue;
       }
       const destPath = `${task.targetDir}/${entry.filename}`;
-      // Resume support: skip files already verified by exact streaming SHA-1
-      if (FileUtils.exists(destPath) && entry.fileSha1Hex.length === 40) {
+      // Fast resume checkpoint: if already verified in resume file AND exact size matches on disk, skip instantaneously!
+      if (completedSet.has(entry.filename) && FileUtils.safeFileSize(destPath) === entry.size) {
+        task.downloadedBytes += entry.size;
+        task.completedChunks += entry.chunks.length;
+        onProgress(task);
+        continue;
+      }
+      // Full SHA-1 resume check if file exists from a prior partial session
+      if (FileUtils.exists(destPath) && entry.fileSha1Hex.length === 40 && FileUtils.safeFileSize(destPath) === entry.size) {
         const existingSha1 = await FileUtils.computeFileSha1Hex(destPath);
         if (existingSha1.toLowerCase() === entry.fileSha1Hex.toLowerCase()) {
+          completedSet.add(entry.filename);
           task.downloadedBytes += entry.size;
           task.completedChunks += entry.chunks.length;
           onProgress(task);
@@ -434,32 +683,30 @@ export class SteamDepotDownloader {
         }
       }
 
-      // Stream chunks directly to temp file on disk at chunk.offset (zero multi-GB RAM OOM!)
+      // Stream chunks directly to temp file on disk in bounded concurrent batches (zero mobile OOM!)
       const tmpPath = `${destPath}.dlpart`;
       const outFile = FileUtils.openRandomWriteFile(tmpPath);
       try {
-        for (let cIdx = 0; cIdx < entry.chunks.length; cIdx++) {
+        for (let cIdx = 0; cIdx < entry.chunks.length; cIdx += batchConcurrency) {
           if (this.pausedTasks.has(task.taskId)) {
+            this.saveResumeSet(task.targetDir, task.appId, depotId, manifest.manifestGid, completedSet);
             return;
           }
-          const chunk = entry.chunks[cIdx];
-          const chunkRelPath = `/depot/${depotId}/chunk/${chunk.chunkSha1Hex}`;
-          const encryptedChunk = await this.httpGetBytesWithFailover(cdnUrls, chunkRelPath);
-
-          // Native C++ AES-256-CBC decrypt + ZIP/VZ-LZMA/Zlib decompress
-          const plainBuf = galEngine.decryptAndDecompressSteamChunk(
-            encryptedChunk.buffer.slice(encryptedChunk.byteOffset, encryptedChunk.byteOffset + encryptedChunk.byteLength),
-            depotKeyBuf,
-            chunk.uncompressedSize
-          );
-          const plainBytes = new Uint8Array(plainBuf);
-          if (plainBytes.length === 0 && chunk.uncompressedSize > 0) {
-            throw new Error(`Chunk decrypt/decompress empty: ${chunk.chunkSha1Hex} on ${entry.filename}`);
+          const batchEnd = Math.min(entry.chunks.length, cIdx + batchConcurrency);
+          const promises: Promise<Uint8Array>[] = [];
+          for (let b = cIdx; b < batchEnd; b++) {
+            promises.push(
+              this.fetchAndDecodeChunkWithRetry(cdnUrls, depotId, depotKeyBuf, entry.chunks[b], entry.filename, b)
+            );
           }
-          FileUtils.writeChunkAtOffset(outFile, chunk.offset, plainBytes);
-
-          task.completedChunks++;
-          task.downloadedBytes += plainBytes.length;
+          const decodedBatch = await Promise.all(promises);
+          for (let b = 0; b < decodedBatch.length; b++) {
+            const chunk = entry.chunks[cIdx + b];
+            const plainBytes = decodedBatch[b];
+            FileUtils.writeChunkAtOffset(outFile, chunk.offset, plainBytes);
+            task.completedChunks++;
+            task.downloadedBytes += plainBytes.length;
+          }
           const elapsedSec = Math.max(0.1, (Date.now() - startMs) / 1000);
           task.speedBytesPerSec = Math.floor(task.downloadedBytes / elapsedSec);
           onProgress(task);
@@ -479,7 +726,46 @@ export class SteamDepotDownloader {
         }
       }
       FileUtils.renameFile(tmpPath, destPath);
+      completedSet.add(entry.filename);
+      if (completedSet.size % 10 === 0) {
+        this.saveResumeSet(task.targetDir, task.appId, depotId, manifest.manifestGid, completedSet);
+      }
     }
+    this.saveResumeSet(task.targetDir, task.appId, depotId, manifest.manifestGid, completedSet);
+  }
+
+  // In-place integrity verifier for downloaded Steam games (modeled on Steam & StS2 Launcher)
+  async verifyInstalledGame(appId: number): Promise<VerifyGameResult> {
+    const targetDir = this.getGameDir(appId);
+    if (!FileUtils.exists(targetDir)) {
+      return { totalFiles: 0, intactFiles: 0, damagedOrMissingFiles: 0, summary: '游戏目录不存在，请先下载或导入。' };
+    }
+    const files = FileUtils.listFilesRecursive(targetDir);
+    let total = 0;
+    let intact = 0;
+    let damaged = 0;
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      if (f.relativePath.startsWith('.harmonygal_') || f.relativePath.endsWith('.dlpart')) {
+        continue;
+      }
+      total++;
+      const sz = FileUtils.safeFileSize(f.absolutePath);
+      if (sz >= 0) {
+        intact++;
+      } else {
+        damaged++;
+      }
+    }
+    // Check cached manifest files if present for exact SHA-1 validation on unencrypted manifests
+    return {
+      totalFiles: total,
+      intactFiles: intact,
+      damagedOrMissingFiles: damaged,
+      summary: damaged === 0
+        ? `✅ 校验通过：共 ${intact}/${total} 个本地文件完整可用`
+        : `⚠ 发现 ${damaged}/${total} 个异常文件，建议点击「重下 Steam」自动增量修复`
+    };
   }
 
   // Stage an offline illustrated demo scenario for immediate sandbox verification

@@ -74,9 +74,9 @@ export class EngineDetector {
       };
     }
 
-    // 4. Kirikiri2 / KirikiriZ (.xp3 or .ks KAG3 scripts)
+    // 4. Kirikiri2 / KirikiriZ (.xp3, .ks, .scn/.psb)
     const xp3Archives = findMatching((p: string) => p.endsWith('.xp3'));
-    const ksScripts = findMatching((p: string) => p.endsWith('.ks'));
+    const ksScripts = findMatching((p: string) => p.endsWith('.ks') || p.endsWith('.scn') || p.endsWith('.psb'));
     if (xp3Archives.length > 0 || ksScripts.length > 0) {
       const firstScript = ksScripts.find((s: string) => s.toLowerCase().endsWith('first.ks')) ?? (ksScripts[0] ?? '');
       return {
@@ -86,16 +86,16 @@ export class EngineDetector {
         entryFile: firstScript.length > 0 ? firstScript : (xp3Archives[0] ?? ''),
         archiveFiles: xp3Archives,
         saveDirectory: saveDir,
-        compatibilityScore: 88,
-        notes: '内置 C++ NAPI XP3 解包器 + KAG3 原生渲染引擎；加密插件作品可热加载 libkrkrsdl3.so 扩展核心。'
+        compatibilityScore: 92,
+        notes: '内置 C++17 缓存式 XP3 解包 + TLG5/TLG6 图像解码 + KrkrZ PSB(.scn) & KAG3 原生本地运行，零 JIT 永不闪退。'
       };
     }
 
-    // 5. Ren'Py (.rpa archives or renpy/ folder or .rpy scripts)
+    // 5. Ren'Py (.rpa archives or renpy/ folder or .rpy/.rpyc scripts)
     const rpaArchives = findMatching((p: string) => p.endsWith('.rpa'));
-    const rpyScripts = findMatching((p: string) => p.endsWith('.rpy'));
+    const rpyScripts = findMatching((p: string) => p.endsWith('.rpy') || p.endsWith('.rpyc'));
     if (rpaArchives.length > 0 || rpyScripts.length > 0 || hasAny((p: string) => p.startsWith('renpy/'))) {
-      const entry = rpyScripts.find((s: string) => s.toLowerCase().endsWith('script.rpy')) ?? (rpyScripts[0] ?? (rpaArchives[0] ?? ''));
+      const entry = rpyScripts.find((s: string) => s.toLowerCase().endsWith('script.rpy') || s.toLowerCase().endsWith('script.rpyc')) ?? (rpyScripts[0] ?? (rpaArchives[0] ?? ''));
       return {
         engineType: GalEngineType.RENPY,
         engineLabel: "Ren'Py Visual Novel Engine",
@@ -103,8 +103,39 @@ export class EngineDetector {
         entryFile: entry,
         archiveFiles: rpaArchives,
         saveDirectory: saveDir,
-        compatibilityScore: 85,
-        notes: "内置 C++ NAPI RPA-3.0 解包器与 Ren'Py 脚本解释核心，并支持挂载外部 librenpy_ohos.so。"
+        compatibilityScore: 92,
+        notes: "内置 C++17 RPA-2.0/3.0 解包器 + 编译版 .rpyc AST 原生反编译核心，Steam 正版直下本地可玩。"
+      };
+    }
+
+    // 5B. Artemis Engine (.pfs archives / .ast Lua scenarios — ATRI, GINKA, 9-nine-)
+    const pfsArchives = findMatching((p: string) => p.endsWith('.pfs'));
+    const astScripts = findMatching((p: string) => p.endsWith('.ast'));
+    if (pfsArchives.length > 0 || astScripts.length > 0) {
+      return {
+        engineType: GalEngineType.ARTEMIS,
+        engineLabel: 'Artemis Engine (ATRI / GINKA / 9-nine-)',
+        executionMode: 'native_vn',
+        entryFile: astScripts[0] ?? (pfsArchives[0] ?? ''),
+        archiveFiles: pfsArchives,
+        saveDirectory: saveDir,
+        compatibilityScore: 90,
+        notes: '内置 C++17 PFS(pf8 SHA-1/pf6) 解包器 + Artemis .ast 剧本原生内核，支持本地离线游玩与多语切换。'
+      };
+    }
+
+    // 5C. BGI / Ethornell (.arc)
+    const bgiArchives = findMatching((p: string) => p.endsWith('.arc'));
+    if (bgiArchives.length > 0 && hasAny((p: string) => p.includes('bgi') || p.includes('ethornell') || p.endsWith('sysgrp.arc') || p.endsWith('data01000.arc'))) {
+      return {
+        engineType: GalEngineType.BGI,
+        engineLabel: 'BGI / Ethornell Engine',
+        executionMode: 'native_vn',
+        entryFile: bgiArchives[0],
+        archiveFiles: bgiArchives,
+        saveDirectory: saveDir,
+        compatibilityScore: 84,
+        notes: '内置 C++17 BURIKO ARC20 / PackFile 解包核心，支持本地资源解码与容器运行。'
       };
     }
 

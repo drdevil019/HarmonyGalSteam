@@ -1,4 +1,5 @@
 #include "archive_formats.h"
+#include "crash_guard.h"
 #include "steam_crypto.h"
 #include "vn_renderer.h"
 
@@ -38,7 +39,7 @@ napi_value CreateArrayBuffer(napi_env env, const std::vector<uint8_t>& vec) {
 
 napi_value GetEngineVersion(napi_env env, napi_callback_info) {
     napi_value res = nullptr;
-    const char* ver = "HarmonyGalEngine 1.0.0 (C++17 NAPI / GLES3 / OHAudio / XP3+RPA+NSA / SteamCrypto)";
+    const char* ver = "HarmonyGalEngine 2.0.0 (C++17 / Zstd+LZMA / TLG5+6 / PSB+RPYC / CrashGuard)";
     napi_create_string_utf8(env, ver, NAPI_AUTO_LENGTH, &res);
     return res;
 }
@@ -303,6 +304,100 @@ napi_value InspectPeExecutable(napi_env env, napi_callback_info info) {
     return res;
 }
 
+napi_value ParseRpycScenario(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string out;
+    if (argc >= 1) {
+        void* data = nullptr;
+        size_t len = 0;
+        napi_get_arraybuffer_info(env, args[0], &data, &len);
+        out = harmonygal::ArchiveReader::ParseRpycScenarioToRpy(static_cast<const uint8_t*>(data), len);
+    }
+    napi_value res = nullptr;
+    napi_create_string_utf8(env, out.c_str(), out.size(), &res);
+    return res;
+}
+
+napi_value ComputeSteamAdler32(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    uint32_t checksum = 0;
+    if (argc >= 1) {
+        void* data = nullptr;
+        size_t len = 0;
+        napi_get_arraybuffer_info(env, args[0], &data, &len);
+        checksum = harmonygal::SteamCrypto::SteamAdler32(static_cast<const uint8_t*>(data), len);
+    }
+    napi_value res = nullptr;
+    napi_create_uint32(env, checksum, &res);
+    return res;
+}
+
+napi_value InstallCrashGuard(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string dir = argc >= 1 ? GetStringArg(env, args[0]) : "";
+    harmonygal::CrashGuard::Install(dir);
+    return nullptr;
+}
+
+napi_value ReadLastCrashReport(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string dir = argc >= 1 ? GetStringArg(env, args[0]) : "";
+    std::string report = harmonygal::CrashGuard::ReadLastCrashReport(dir);
+    napi_value res = nullptr;
+    napi_create_string_utf8(env, report.c_str(), report.size(), &res);
+    return res;
+}
+
+napi_value StatFileSize(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string path = argc >= 1 ? GetStringArg(env, args[0]) : "";
+    int64_t sz = harmonygal::CrashGuard::StatFileSize(path);
+    napi_value res = nullptr;
+    napi_create_int64(env, sz, &res);
+    return res;
+}
+
+napi_value ProbeExecMemCapability(napi_env env, napi_callback_info) {
+    std::string json = harmonygal::CrashGuard::ProbeExecMemCapability();
+    napi_value res = nullptr;
+    napi_create_string_utf8(env, json.c_str(), json.size(), &res);
+    return res;
+}
+
+napi_value LaunchBox64ForkChild(napi_env env, napi_callback_info info) {
+    size_t argc = 5;
+    napi_value args[5];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string json = "{\"ok\":false,\"pid\":0,\"error\":\"Missing arguments\"}";
+    if (argc >= 5) {
+        json = harmonygal::CrashGuard::LaunchBox64ForkChild(
+            GetStringArg(env, args[0]),
+            GetStringArg(env, args[1]),
+            GetStringArg(env, args[2]),
+            GetStringArg(env, args[3]),
+            GetStringArg(env, args[4])
+        );
+    }
+    napi_value res = nullptr;
+    napi_create_string_utf8(env, json.c_str(), json.size(), &res);
+    return res;
+}
+
+napi_value ClearArchiveCache(napi_env, napi_callback_info) {
+    harmonygal::ArchiveReader::ClearCache();
+    return nullptr;
+}
+
 // OH_NativeXComponent lifecycle callbacks
 void OnSurfaceCreatedCB(OH_NativeXComponent* component, void* window) {
     uint64_t width = 1280, height = 720;
@@ -354,7 +449,15 @@ static napi_value Init(napi_env env, napi_value exports) {
         { "parsePsbScenario", nullptr, ParsePsbScenario, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "decodeNscriptDat", nullptr, DecodeNscriptDat, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "decodeTextAuto", nullptr, DecodeTextAuto, nullptr, nullptr, nullptr, napi_default, nullptr },
-        { "inspectPeExecutable", nullptr, InspectPeExecutable, nullptr, nullptr, nullptr, napi_default, nullptr }
+        { "inspectPeExecutable", nullptr, InspectPeExecutable, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "parseRpycScenario", nullptr, ParseRpycScenario, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "computeSteamAdler32", nullptr, ComputeSteamAdler32, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "installCrashGuard", nullptr, InstallCrashGuard, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "readLastCrashReport", nullptr, ReadLastCrashReport, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "statFileSize", nullptr, StatFileSize, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "probeExecMemCapability", nullptr, ProbeExecMemCapability, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "launchBox64ForkChild", nullptr, LaunchBox64ForkChild, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "clearArchiveCache", nullptr, ClearArchiveCache, nullptr, nullptr, nullptr, napi_default, nullptr }
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
 

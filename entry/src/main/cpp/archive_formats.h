@@ -48,8 +48,10 @@ public:
     static std::vector<uint8_t> ExtractEntry(const std::string& filePath, const std::string& entryPath);
     static int ExtractAll(const std::string& filePath, const std::string& outputDir);
     static std::string IndexToJson(const ArchiveIndex& idx);
+    static void ClearCache();
     static std::vector<uint8_t> DecodeTlgToBmp(const uint8_t* data, size_t len);
     static std::string ParsePsbScenarioToKag(const uint8_t* data, size_t len);
+    static std::string ParseRpycScenarioToRpy(const uint8_t* data, size_t len);
     static std::string DecodeNscriptDat(const uint8_t* data, size_t len);
     static std::string DecodeTextAuto(const uint8_t* data, size_t len);
     static std::string InspectPeExecutable(const std::string& filePath);

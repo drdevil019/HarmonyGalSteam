@@ -3,6 +3,8 @@
 export enum GalEngineType {
   KIRIKIRI = 'kirikiri',
   RENPY = 'renpy',
+  ARTEMIS = 'artemis',
+  BGI = 'bgi',
   ONSCRIPTER = 'onscripter',
   WEB_HTML5 = 'web_html5',
   TYRANO = 'tyrano',

@@ -1,4 +1,5 @@
 #include "steam_crypto.h"
+#include "thirdparty/zstd.h"
 
 #include <algorithm>
 #include <array>
@@ -579,6 +580,49 @@ std::vector<uint8_t> SteamCrypto::UnpackSteamVZip(const uint8_t* input, size_t i
     return DecompressLzmaRaw(props, comp, compLen, expectedSize);
 }
 
+// Steam VZstd ("VSZa") format (modern Steam3 CDN chunks):
+// 8-byte header ('V','S','Z','a', crc32[4]) + Zstd frame + 15-byte footer (crc32[4], outSize[4], 0[4], 'z','S','V')
+std::vector<uint8_t> SteamCrypto::UnpackSteamVZstd(
+    const uint8_t* input,
+    size_t inputLen,
+    uint32_t expectedOutSize
+) {
+    if (input == nullptr || inputLen < 8) {
+        return {};
+    }
+    const uint8_t* framePtr = input;
+    size_t frameLen = inputLen;
+    size_t outSize = expectedOutSize;
+
+    // Valve VSZa envelope
+    if (inputLen >= 23 &&
+        input[0] == 'V' && input[1] == 'S' && input[2] == 'Z' && input[3] == 'a' &&
+        input[inputLen - 3] == 'z' && input[inputLen - 2] == 'S' && input[inputLen - 1] == 'V') {
+        uint32_t footerSize = ReadLE32(input + inputLen - 11);
+        if (footerSize > 0 && footerSize <= (128u * 1024u * 1024u)) {
+            outSize = footerSize;
+        }
+        framePtr = input + 8;
+        frameLen = inputLen - 23;
+    }
+
+    unsigned long long contentSize = ZSTD_getFrameContentSize(framePtr, frameLen);
+    if (contentSize != ZSTD_CONTENTSIZE_UNKNOWN && contentSize != ZSTD_CONTENTSIZE_ERROR && contentSize <= (128ULL * 1024ULL * 1024ULL)) {
+        outSize = static_cast<size_t>(contentSize);
+    }
+    if (outSize == 0 || outSize > (128u * 1024u * 1024u)) {
+        return {};
+    }
+
+    std::vector<uint8_t> out(outSize);
+    size_t res = ZSTD_decompress(out.data(), out.size(), framePtr, frameLen);
+    if (ZSTD_isError(res)) {
+        return {};
+    }
+    out.resize(res);
+    return out;
+}
+
 std::vector<uint8_t> SteamCrypto::DecryptAndDecompressChunk(
     const uint8_t* encrypted,
     size_t encryptedLen,
@@ -589,6 +633,16 @@ std::vector<uint8_t> SteamCrypto::DecryptAndDecompressChunk(
     auto decrypted = DecryptSteamSymmetric(encrypted, encryptedLen, key32, keyLen);
     if (decrypted.empty()) {
         return {};
+    }
+    // Check Valve VZstd ("VSZa") or raw Zstd frame (0x28 0xB5 0x2F 0xFD) — used by modern Steam3 depots!
+    if ((decrypted.size() >= 23 && decrypted[0] == 'V' && decrypted[1] == 'S' &&
+         decrypted[2] == 'Z' && decrypted[3] == 'a') ||
+        (decrypted.size() >= 4 && decrypted[0] == 0x28 && decrypted[1] == 0xB5 &&
+         decrypted[2] == 0x2F && decrypted[3] == 0xFD)) {
+        auto zstdOut = UnpackSteamVZstd(decrypted.data(), decrypted.size(), expectedUncompressedSize);
+        if (!zstdOut.empty()) {
+            return zstdOut;
+        }
     }
     // Check Valve VZip ("VZ") LZMA container (used heavily by classic & modern Steam Galgames)
     if (decrypted.size() >= 22 && decrypted[0] == 'V' && decrypted[1] == 'Z' &&
@@ -667,6 +721,18 @@ std::string SteamCrypto::Sha1Hex(const uint8_t* data, size_t len) {
 
 uint32_t SteamCrypto::Adler32(const uint8_t* data, size_t len) {
     return static_cast<uint32_t>(adler32(1L, data, static_cast<uInt>(len)));
+}
+
+// Steam's 0-seeded Adler32 (exact O(1) conversion from RFC 1950 seed=1, matching SteamKit2/FastChunkCrypto)
+uint32_t SteamCrypto::SteamAdler32(const uint8_t* data, size_t len) {
+    if (data == nullptr || len == 0) return 0;
+    constexpr uint64_t kBase = 65521ULL;
+    uint64_t rfc = static_cast<uint64_t>(adler32(1L, data, static_cast<uInt>(len)));
+    uint64_t s1Rfc = rfc & 0xFFFFULL;
+    uint64_t s2Rfc = (rfc >> 16) & 0xFFFFULL;
+    uint64_t s1 = (s1Rfc + kBase - 1ULL) % kBase;
+    uint64_t s2 = (s2Rfc + kBase - (static_cast<uint64_t>(len) % kBase)) % kBase;
+    return static_cast<uint32_t>((s2 << 16) | s1);
 }
 
 } // namespace harmonygal

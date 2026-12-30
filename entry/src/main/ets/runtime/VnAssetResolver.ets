@@ -46,7 +46,8 @@ export interface GalleryAssetItem {
 const IMAGE_EXTS: string[] = ['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tlg'];
 const AUDIO_EXTS: string[] = ['.ogg', '.wav', '.mp3', '.m4a', '.opus', '.flac'];
 const VIDEO_EXTS: string[] = ['.mp4', '.webm', '.mkv'];
-const SCRIPT_EXTS: string[] = ['.ks', '.rpy', '.ons', '.scn', '.psb'];
+const SCRIPT_EXTS: string[] = ['.ks', '.rpy', '.rpyc', '.ast', '.ons', '.scn', '.psb'];
+const MAX_CACHE_BYTES: number = 200 * 1024 * 1024; // 200 MB bounded disk cache to prevent mobile storage/OOM crashes
 
 export class VnAssetResolver {
   private readonly appId: number;
@@ -208,11 +209,19 @@ export class VnAssetResolver {
     }
     const lower = this.normalizeKey(filename);
     const ab = rawBytes.buffer.slice(rawBytes.byteOffset, rawBytes.byteOffset + rawBytes.byteLength);
-    if (lower.endsWith('.scn') || lower.endsWith('.psb')) {
-      return galEngine.parsePsbScenario(ab);
-    }
-    if (lower.endsWith('nscript.dat')) {
-      return galEngine.decodeNscriptDat(ab);
+    try {
+      if (lower.endsWith('.scn') || lower.endsWith('.psb')) {
+        return galEngine.parsePsbScenario(ab);
+      }
+      if (lower.endsWith('.rpyc')) {
+        return galEngine.parseRpycScenario(ab);
+      }
+      if (lower.endsWith('nscript.dat')) {
+        return galEngine.decodeNscriptDat(ab);
+      }
+    } catch (err) {
+      Logger.warn('VnAssetResolver', `Binary scenario decode error (${filename}): ${Logger.formatError(err)}`);
+      return '';
     }
     const utf8Text = galEngine.decodeTextAuto(ab);
     // If UTF-8 decoding produced replacement characters, auto-decode Japanese Shift-JIS (CP932) or Chinese GBK (CP936)
@@ -286,7 +295,7 @@ export class VnAssetResolver {
       let chosen = this.looseScripts[0];
       for (let i = 0; i < this.looseScripts.length; i++) {
         const bn = this.basename(this.looseScripts[i].relativePath);
-        if (bn === 'first.ks' || bn === 'script.rpy' || bn === '0.txt' || bn === 'nscript.dat') {
+        if (bn === 'first.ks' || bn === 'script.rpy' || bn === 'script.rpyc' || bn === '0.txt' || bn === 'nscript.dat') {
           chosen = this.looseScripts[i];
           break;
         }
@@ -307,7 +316,7 @@ export class VnAssetResolver {
       let chosen = this.archiveScripts[0];
       for (let i = 0; i < this.archiveScripts.length; i++) {
         const bn = this.basename(this.archiveScripts[i].entryPath);
-        if (bn === 'first.ks' || bn === 'script.rpy' || bn === '0.txt' || bn === 'nscript.dat') {
+        if (bn === 'first.ks' || bn === 'script.rpy' || bn === 'script.rpyc' || bn === '0.txt' || bn === 'nscript.dat') {
           chosen = this.archiveScripts[i];
           break;
         }
@@ -316,11 +325,14 @@ export class VnAssetResolver {
       if (buf.byteLength > 0) {
         const txt = this.decodeScriptBytes(chosen.entryPath, new Uint8Array(buf));
         if (txt.trim().length > 0) {
-          const isPsb = chosen.entryPath.toLowerCase().endsWith('.scn') || chosen.entryPath.toLowerCase().endsWith('.psb');
+          const lp = chosen.entryPath.toLowerCase();
+          const isPsb = lp.endsWith('.scn') || lp.endsWith('.psb');
+          const isRpyc = lp.endsWith('.rpyc');
+          const isAst = lp.endsWith('.ast');
           return {
             scriptName: chosen.entryPath,
             scriptText: txt,
-            sourceLabel: isPsb ? 'KirikiriZ PSB 原生解码' : '原生档案解包',
+            sourceLabel: isPsb ? 'KirikiriZ PSB 原生解码' : (isRpyc ? "Ren'Py RPYC AST 原生反编译" : (isAst ? 'Artemis AST 原生内核' : '原生档案解包')),
             realAssetCount: this.realAssetCount
           };
         }
@@ -382,21 +394,56 @@ export class VnAssetResolver {
     return null;
   }
 
+  private pruneExtractedCacheIfNeeded(subFolder: string): void {
+    try {
+      const dir = `${this.cacheDir}/${subFolder}/${this.appId}`;
+      if (!FileUtils.exists(dir)) {
+        return;
+      }
+      const files = FileUtils.listFilesRecursive(dir);
+      let total = 0;
+      for (let i = 0; i < files.length; i++) {
+        total += files[i].size;
+      }
+      if (total <= MAX_CACHE_BYTES) {
+        return;
+      }
+      // Sort oldest first and evict until below 60% of cap
+      files.sort((a: LocalFileDescriptor, b: LocalFileDescriptor) => a.mtimeMs - b.mtimeMs);
+      const target = Math.floor(MAX_CACHE_BYTES * 0.6);
+      for (let i = 0; i < files.length && total > target; i++) {
+        FileUtils.deleteRecursive(files[i].absolutePath);
+        total -= files[i].size;
+      }
+      Logger.info('VnAssetResolver', `Pruned ${subFolder} cache to ${FileUtils.formatBytes(total)}`);
+    } catch (_e) {
+      // non-fatal
+    }
+  }
+
   private extractArchiveAssetToFile(ref: IndexedArchiveFile, subFolder: string): string | null {
     const cacheId = `${subFolder}::${ref.archiveAbsPath}::${ref.entryPath}`;
     const cached = this.extractedCache.get(cacheId);
     if (cached !== undefined && FileUtils.exists(cached)) {
       return cached;
     }
-    const buf = galEngine.extractArchiveEntry(ref.archiveAbsPath, ref.entryPath);
-    if (buf.byteLength === 0) {
+    try {
+      const buf = galEngine.extractArchiveEntry(ref.archiveAbsPath, ref.entryPath);
+      if (buf.byteLength === 0) {
+        return null;
+      }
+      const safeName = ref.entryPath.replace(/[^a-zA-Z0-9._-]/g, '_');
+      const destPath = `${this.cacheDir}/${subFolder}/${this.appId}/${safeName}`;
+      FileUtils.writeBytesAtomic(destPath, new Uint8Array(buf));
+      this.extractedCache.set(cacheId, destPath);
+      if (this.extractedCache.size % 25 === 0) {
+        this.pruneExtractedCacheIfNeeded(subFolder);
+      }
+      return destPath;
+    } catch (err) {
+      Logger.warn('VnAssetResolver', `Safe extract skip (${ref.entryPath}): ${Logger.formatError(err)}`);
       return null;
     }
-    const safeName = ref.entryPath.replace(/[^a-zA-Z0-9._-]/g, '_');
-    const destPath = `${this.cacheDir}/${subFolder}/${this.appId}/${safeName}`;
-    FileUtils.writeBytesAtomic(destPath, new Uint8Array(buf));
-    this.extractedCache.set(cacheId, destPath);
-    return destPath;
   }
 
   private lookupRealImage(assetKey: string): string | null {

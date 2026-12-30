@@ -36,6 +36,12 @@ public:
 
     static std::vector<uint8_t> UnpackSteamVZip(const uint8_t* input, size_t inputLen);
 
+    static std::vector<uint8_t> UnpackSteamVZstd(
+        const uint8_t* input,
+        size_t inputLen,
+        uint32_t expectedOutSize
+    );
+
     static std::vector<uint8_t> UnpackSteamManifestZip(const uint8_t* input, size_t inputLen);
 
     static std::vector<uint8_t> DecryptAndDecompressChunk(
@@ -48,6 +54,7 @@ public:
 
     static std::string Sha1Hex(const uint8_t* data, size_t len);
     static uint32_t Adler32(const uint8_t* data, size_t len);
+    static uint32_t SteamAdler32(const uint8_t* data, size_t len);
 };
 
 } // namespace harmonygal

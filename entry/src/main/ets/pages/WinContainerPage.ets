@@ -6,12 +6,15 @@
 //    (Touch-as-Mouse, Right-Click Menu, Ctrl Skip, Space Hide UI, Wheel-Up Backlog, Esc, Enter)
 
 import { promptAction, router, window } from '@kit.ArkUI';
-import { common } from '@kit.AbilityKit';
+import { common, Want } from '@kit.AbilityKit';
 import { webview } from '@kit.ArkWeb';
+import { AppStorageKeys } from '../common/Constants';
 import { FileUtils } from '../common/FileUtils';
 import { Logger } from '../common/Logger';
+import { ExecMemProbeResult } from '../model/SteamModels';
 import { DriveCSummary, PeInspectionResult, WineContainerConfig, WinePrefixManager } from '../runtime/WinePrefixManager';
 import { SteamDepotDownloader } from '../steam/SteamDepotDownloader';
+import galEngine from 'libgalengine.so';
 
 interface WinContainerParams {
   appId?: number;
@@ -25,6 +28,7 @@ interface WinContainerParams {
 struct WinContainerPage {
   private webController: webview.WebviewController = new webview.WebviewController();
 
+  @StorageLink(AppStorageKeys.EXEC_MEM_PROBE) execProbe: ExecMemProbeResult | null = null;
   @State cfg: WineContainerConfig = WinePrefixManager.getInstance().getConfig();
   @State winVersion: string = 'Windows 10 (x64)';
   @State winLocale: string = 'ja_JP.CP932';
@@ -125,6 +129,57 @@ struct WinContainerPage {
     this.setLandscape(true);
   }
 
+  private runLiveExecMemProbe(): void {
+    try {
+      const parsed = JSON.parse(galEngine.probeExecMemCapability()) as ExecMemProbeResult;
+      this.execProbe = parsed;
+      AppStorage.setOrCreate(AppStorageKeys.EXEC_MEM_PROBE, parsed);
+      this.statusMsg = parsed.summary;
+    } catch (err) {
+      this.statusMsg = `探针执行异常：${Logger.formatError(err)}`;
+    }
+  }
+
+  private async launchInstalledWineHua(): Promise<void> {
+    try {
+      const ctx = getContext(this) as common.UIAbilityContext;
+      const want: Want = {
+        bundleName: 'app.hackeris.winehua',
+        abilityName: 'EntryAbility'
+      };
+      await ctx.startAbility(want);
+      this.statusMsg = '✅ 已唤起本机 WineHua (Box64+Wine) 容器！';
+    } catch (_err) {
+      this.statusMsg = 'ℹ 本机尚未安装 WineHua（app.hackeris.winehua）。可从 GitHub winehua/WineHua 侧载安装，或直接使用下方原生 Galgame 内核 / 容器桌面模式。';
+      promptAction.showToast({ message: '未检测到本机 WineHua，可使用原生内核或容器桌面' });
+    }
+  }
+
+  private tryLocalBox64Launch(exePath: string): void {
+    if (this.execProbe !== null && !this.execProbe.anonExecExecuted) {
+      this.statusMsg = `⚠ 当前鸿蒙手机内核拒绝匿名页 PROT_EXEC（errno=${this.execProbe.errnoRwToRx}），无法本地 JIT 执行 x86 .exe；请直接点击「立即游玩」走零 JIT 原生 Galgame 内核，或点击「▶ 启动容器桌面」。`;
+      promptAction.showToast({ message: '当前内核禁用 JIT，请使用原生引擎或容器桌面' });
+      return;
+    }
+    const rootfs = WinePrefixManager.getInstance().getRootfsPath();
+    const box64So = `${rootfs}/libbox64.so`;
+    const wineBin = `${rootfs}/wine/bin/wine64`;
+    if (!FileUtils.exists(box64So) || !FileUtils.exists(wineBin)) {
+      this.statusMsg = `ℹ 本机内核已支持 RW→RX！请将 ARM64 libbox64.so 与 musl wine 放入 ${rootfs} 后即可一键本机直跑 ${exePath}。`;
+      promptAction.showToast({ message: '请先导入 ARM64 Box64+Wine 运行时包' });
+      return;
+    }
+    const envLines = [
+      `WINEPREFIX=${WinePrefixManager.getInstance().getPrefixRoot()}`,
+      `LANG=${this.winLocale}`,
+      `LC_ALL=${this.winLocale}`,
+      'BOX64_NOBANNER=1',
+      'BOX64_SAFEFLAGS=1'
+    ].join('\n');
+    const res = galEngine.launchBox64ForkChild(box64So, wineBin, exePath, envLines, WinePrefixManager.getInstance().getDriveCPath());
+    this.statusMsg = `⚡ Box64 子进程返回：${res}`;
+  }
+
   private exitWindowsDesktop(): void {
     this.desktopActive = false;
     this.ctrlHold = false;
@@ -212,13 +267,72 @@ struct WinContainerPage {
 
         Scroll() {
           Column({ space: 14 }) {
+            // Real-Device Hardware ExecMem / Box64 Capability Probe Card
+            Column({ space: 6 }) {
+              Row() {
+                Text('🔬 本机硬件内核能力实测 (GameHub / WineHua 标准)')
+                  .fontSize(13)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor('#2EE59D')
+                  .layoutWeight(1)
+                Button('重测')
+                  .height(26)
+                  .fontSize(11)
+                  .backgroundColor('#252C48')
+                  .fontColor('#FFFFFF')
+                  .onClick(() => this.runLiveExecMemProbe())
+              }
+              .width('100%')
+
+              if (this.execProbe !== null) {
+                Text(`架构：${this.execProbe.arch} | 匿名 RWX：${this.execProbe.anonRwx ? '✅ 允许' : '❌ 拒绝(' + this.execProbe.errnoRwx + ')'} | RW→RX 执行：${this.execProbe.anonExecExecuted ? '✅ 通过' : '❌ 拒绝(' + this.execProbe.errnoRwToRx + ')'} | fork：${this.execProbe.forkSupported ? '✅' : '❌'}`)
+                  .fontSize(11)
+                  .fontColor(this.execProbe.anonExecExecuted ? '#2EE59D' : '#FFB703')
+                Text(this.execProbe.summary)
+                  .fontSize(11)
+                  .lineHeight(17)
+                  .fontColor('#C4CBE3')
+              } else {
+                Text('点击右侧「重测」实时探测当前纯血鸿蒙设备内核对匿名可执行内存与 fork 的支持状态。')
+                  .fontSize(11)
+                  .fontColor('#9AA3C2')
+              }
+
+              Row({ space: 8 }) {
+                Button('🍷 唤起本机 WineHua')
+                  .layoutWeight(1)
+                  .height(34)
+                  .fontSize(11)
+                  .backgroundColor('#2B2654')
+                  .fontColor('#E4DCFF')
+                  .borderRadius(8)
+                  .onClick(() => this.launchInstalledWineHua())
+                Button('⚡ 探测本地 Box64')
+                  .layoutWeight(1)
+                  .height(34)
+                  .fontSize(11)
+                  .backgroundColor('#1E3A3A')
+                  .fontColor('#9EF0D0')
+                  .borderRadius(8)
+                  .onClick(() => this.tryLocalBox64Launch(this.scannedExes.length > 0 ? this.scannedExes[0].exePath : 'explorer.exe'))
+              }
+              .width('100%')
+              .margin({ top: 4 })
+            }
+            .width('100%')
+            .padding(14)
+            .backgroundColor('#141E2B')
+            .borderRadius(14)
+            .border({ width: 1, color: '#2B4B5C' })
+            .alignItems(HorizontalAlign.Start)
+
             // Architecture Clarity Banner
             Column({ space: 6 }) {
-              Text('WinGal 混合容器引擎（纯血鸿蒙 NEXT 适配架构）')
+              Text('WinGal 本地双引擎容器（纯血鸿蒙 Galgame 专精）')
                 .fontSize(14)
                 .fontWeight(FontWeight.Bold)
                 .fontColor('#FFFFFF')
-              Text('• 第一层（100% 离线原生）：内置 C++17 内核 + 虚拟 C:\\ 前缀 + 日区 CP932/GBK 转码，免 Wine 直接原生运行 Kirikiri2/Z(.xp3/.scn PSB)、Ren\'Py(.rpa)、ONScripter(.nsa/nscript.dat)、Artemis(.pfs)、BGI(.arc) 及 HTML5/RPGM/Tyrano 作品。\n• 第二层（全量 Windows .exe 容器桌面）：纯血鸿蒙沙盒受 W^X 限制无法直接 JIT 执行 x86-64 .exe，通过对接本机/局域网 Windows 或 Linux+Wine 容器（companion/harmony_gal_companion.py），以 Winlator 同款虚拟键鼠与 60fps 画面全量运行 100% Windows Steam Galgame（含 Siglus、Unity、CatSystem2 与加密 DLL 作品）。')
+              Text('• 第一层（100% 手机本地离线零闪退）：C++17 原生解包 + 缓存式索引 + TLG5/6 + KrkrZ PSB(.scn) + Ren\'Py .rpyc AST + Artemis .ast + ONScripter + ArkWeb，支持 Steam 正版直下本地直接游玩。\n• 第二层（闭源 Windows .exe 兼容）：支持本机 Box64+Wine（在允许 RW→RX 的平板/PC/Debug 机型）或一键对接 WineHua / USB+局域网 WinContainer 桌面。')
                 .fontSize(12)
                 .lineHeight(18)
                 .fontColor('#C4CBE3')

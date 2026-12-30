@@ -170,6 +170,33 @@ export class SteamAuthService {
     return dev;
   }
 
+  private mapSteamEResult(code: number): string {
+    switch (code) {
+      case 5: return '账号或密码错误 (EResult=5)';
+      case 15: return '权限不足或未购买此游戏 (EResult=15)';
+      case 18: return 'Steam 账号不存在 (EResult=18)';
+      case 63: return '需要输入邮箱 Steam Guard 验证码 (EResult=63)';
+      case 65: return '验证码错误，请重新输入 (EResult=65)';
+      case 84: return '请求过于频繁，请等待 1 分钟后再试 (EResult=84)';
+      case 85: return '需要手机令牌验证码 (EResult=85)';
+      case 88: return '登录会话或二维码已过期，请刷新重试 (EResult=88)';
+      default: return `Steam 服务器返回 EResult=${code}`;
+    }
+  }
+
+  private extractHeaderEResult(headerObj: Object | undefined): number {
+    if (headerObj === undefined || headerObj === null) {
+      return 1;
+    }
+    const rec = headerObj as Record<string, string | number | undefined>;
+    const raw = rec['x-eresult'] ?? rec['X-eresult'] ?? rec['X-EResult'];
+    if (raw === undefined) {
+      return 1;
+    }
+    const n = parseInt(String(raw), 10);
+    return isNaN(n) ? 1 : n;
+  }
+
   private async postProtobuf(url: string, payload: Uint8Array, isGet: boolean = false): Promise<Uint8Array> {
     const req = http.createHttp();
     try {
@@ -179,7 +206,8 @@ export class SteamAuthService {
         method: isGet ? http.RequestMethod.GET : http.RequestMethod.POST,
         header: {
           'Content-Type': 'application/x-www-form-urlencoded',
-          'Accept': 'application/octet-stream'
+          'Accept': 'application/octet-stream',
+          'User-Agent': SteamEndpoints.CDN_USER_AGENT
         },
         extraData: isGet ? undefined : `input_protobuf_encoded=${b64}`,
         expectDataType: http.HttpDataType.ARRAY_BUFFER,
@@ -188,6 +216,10 @@ export class SteamAuthService {
       });
       if (response.responseCode < 200 || response.responseCode >= 300) {
         throw new Error(`Steam Auth HTTP ${response.responseCode}`);
+      }
+      const eresult = this.extractHeaderEResult(response.header);
+      if (eresult !== 1 && eresult !== 20 && eresult !== 0) {
+        throw new Error(this.mapSteamEResult(eresult));
       }
       return new Uint8Array(response.result as ArrayBuffer);
     } finally {

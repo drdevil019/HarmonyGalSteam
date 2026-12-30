@@ -62,6 +62,35 @@ export interface SteamDepotInfo {
   manifestGid: string;
   maxSizeBytes: number;
   language: string;
+  sharedFromAppId?: number;
+}
+
+export interface SteamAppDepotPreview {
+  appId: number;
+  branch: string;
+  availableBranches: string[];
+  depots: SteamDepotInfo[];
+  totalEstimatedBytes: number;
+  sourceNote: string;
+}
+
+export interface VerifyGameResult {
+  totalFiles: number;
+  intactFiles: number;
+  damagedOrMissingFiles: number;
+  summary: string;
+}
+
+export interface ExecMemProbeResult {
+  anonRwx: boolean;
+  anonRwToRx: boolean;
+  anonExecExecuted: boolean;
+  forkSupported: boolean;
+  errnoRwx: number;
+  errnoRwToRx: number;
+  errnoFork: number;
+  arch: string;
+  summary: string;
 }
 
 export interface ManifestChunk {

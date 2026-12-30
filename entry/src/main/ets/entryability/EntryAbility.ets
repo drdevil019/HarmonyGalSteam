@@ -1,10 +1,11 @@
-import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit';
+import { AbilityConstant, errorManager, UIAbility, Want } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
 import { AppStorageKeys } from '../common/Constants';
 import { FileUtils } from '../common/FileUtils';
 import { Logger } from '../common/Logger';
 import { OsCompat } from '../common/OsCompat';
 import { RuntimePreferences } from '../model/GalgameModels';
+import { ExecMemProbeResult } from '../model/SteamModels';
 import { SaveBridgeManager } from '../runtime/SaveBridgeManager';
 import { WinePrefixManager } from '../runtime/WinePrefixManager';
 import { SteamAuthService } from '../steam/SteamAuthService';
@@ -12,14 +13,50 @@ import { SteamCloudSyncService } from '../steam/SteamCloudSyncService';
 import { SteamCmClient } from '../steam/SteamCmClient';
 import { SteamDepotDownloader } from '../steam/SteamDepotDownloader';
 import { SteamLibraryService } from '../steam/SteamLibraryService';
+import galEngine from 'libgalengine.so';
 
 export default class EntryAbility extends UIAbility {
+  private errorObserverId: number = -1;
+
   onCreate(_want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     const filesDir = this.context.filesDir;
     FileUtils.ensureDir(`${filesDir}/games`);
     FileUtils.ensureDir(`${filesDir}/saves`);
     FileUtils.ensureDir(`${filesDir}/snapshots`);
     FileUtils.ensureDir(`${filesDir}/plugins`);
+
+    // 1. Install Native C++17 CrashGuard + Seccomp ENOSYS guard (learned from cocolinfff/HSL)
+    try {
+      galEngine.installCrashGuard(filesDir);
+    } catch (err) {
+      Logger.warn('EntryAbility', `Native CrashGuard init skipped: ${Logger.formatError(err)}`);
+    }
+
+    // 2. Register Global ArkTS ErrorManager observer to prevent uncaught script/UI crashes
+    try {
+      this.errorObserverId = errorManager.on('error', {
+        onUnhandledException: (errMsg: string) => {
+          Logger.error('CrashGuard', `Caught unhandled ArkTS exception: ${errMsg}`);
+        },
+        onException: (errObj: Error) => {
+          Logger.error('CrashGuard', `Caught ArkTS error: ${errObj.name}: ${errObj.message}`);
+        }
+      });
+    } catch (err) {
+      Logger.warn('EntryAbility', `ErrorManager register skipped: ${Logger.formatError(err)}`);
+    }
+
+    // 3. Run safe Hardware ExecMem & Fork capability probe on this exact HarmonyOS device
+    try {
+      const probeJson = galEngine.probeExecMemCapability();
+      const probe = JSON.parse(probeJson) as ExecMemProbeResult;
+      AppStorage.setOrCreate(AppStorageKeys.EXEC_MEM_PROBE, probe);
+      Logger.info('EntryAbility', `ExecMemProbe: rwx=${probe.anonRwx}, rw2rx=${probe.anonRwToRx}, exec=${probe.anonExecExecuted}, fork=${probe.forkSupported}`);
+    } catch (err) {
+      Logger.warn('EntryAbility', `ExecMemProbe failed: ${Logger.formatError(err)}`);
+    }
+
+    AppStorage.setOrCreate(AppStorageKeys.DOWNLOAD_CELL_ID, 0);
 
     SteamLibraryService.getInstance().setSandboxDir(filesDir);
     SteamDepotDownloader.getInstance().setSandboxDir(filesDir);
@@ -74,6 +111,19 @@ export default class EntryAbility extends UIAbility {
   }
 
   onDestroy(): void {
+    if (this.errorObserverId >= 0) {
+      try {
+        errorManager.off('error', this.errorObserverId);
+      } catch (_e) {
+        // ignore
+      }
+      this.errorObserverId = -1;
+    }
+    try {
+      galEngine.clearArchiveCache();
+    } catch (_e) {
+      // ignore
+    }
     SteamCmClient.getInstance().disconnect();
     Logger.info('EntryAbility', 'EntryAbility destroyed cleanly');
   }

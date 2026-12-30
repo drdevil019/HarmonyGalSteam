@@ -5,7 +5,11 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <list>
+#include <memory>
+#include <mutex>
 #include <sstream>
+#include <sys/stat.h>
 #include <unordered_map>
 #include <variant>
 
@@ -778,6 +782,58 @@ ArchiveIndex ParseBgiArc(const std::string& filePath) {
 
 } // namespace
 
+namespace {
+
+constexpr size_t kMaxArchiveCacheEntries = 12;
+constexpr uint64_t kMaxSingleExtractBytes = 32ULL * 1024ULL * 1024ULL; // 32 MB OOM safety cap
+
+struct CachedArchiveItem {
+    std::string cacheKey;
+    std::shared_ptr<ArchiveIndex> index;
+};
+
+std::mutex g_archiveCacheMutex;
+std::list<CachedArchiveItem> g_archiveCache;
+
+std::string MakeArchiveCacheKey(const std::string& filePath) {
+    struct stat st{};
+    if (stat(filePath.c_str(), &st) == 0) {
+        return filePath + "|" + std::to_string(static_cast<int64_t>(st.st_size)) + "|" +
+               std::to_string(static_cast<int64_t>(st.st_mtime));
+    }
+    return filePath;
+}
+
+std::shared_ptr<ArchiveIndex> GetCachedOrReadIndex(const std::string& filePath) {
+    std::string key = MakeArchiveCacheKey(filePath);
+    {
+        std::lock_guard<std::mutex> lock(g_archiveCacheMutex);
+        for (auto it = g_archiveCache.begin(); it != g_archiveCache.end(); ++it) {
+            if (it->cacheKey == key) {
+                auto found = it->index;
+                g_archiveCache.splice(g_archiveCache.begin(), g_archiveCache, it);
+                return found;
+            }
+        }
+    }
+    auto parsed = std::make_shared<ArchiveIndex>(ArchiveReader::ReadIndex(filePath));
+    if (parsed->error.empty() && !parsed->entries.empty()) {
+        std::lock_guard<std::mutex> lock(g_archiveCacheMutex);
+        g_archiveCache.push_front(CachedArchiveItem{ key, parsed });
+        while (g_archiveCache.size() > kMaxArchiveCacheEntries) {
+            g_archiveCache.pop_back();
+        }
+    }
+    return parsed;
+}
+
+} // namespace
+
+void ArchiveReader::ClearCache() {
+    std::lock_guard<std::mutex> lock(g_archiveCacheMutex);
+    g_archiveCache.clear();
+}
+
 ArchiveIndex ArchiveReader::ReadIndex(const std::string& filePath) {
     ArchiveFormat fmt = DetectFormat(filePath);
     if (fmt == ArchiveFormat::KIRIKIRI_XP3) return ParseXp3(filePath);
@@ -793,7 +849,9 @@ ArchiveIndex ArchiveReader::ReadIndex(const std::string& filePath) {
 }
 
 std::vector<uint8_t> ArchiveReader::ExtractEntry(const std::string& filePath, const std::string& entryPath) {
-    ArchiveIndex idx = ReadIndex(filePath);
+    auto idxPtr = GetCachedOrReadIndex(filePath);
+    const ArchiveIndex& idx = *idxPtr;
+    if (!idx.error.empty() || idx.entries.empty()) return {};
     std::string target = entryPath;
     std::replace(target.begin(), target.end(), '\\', '/');
     std::string targetLower = target;
@@ -817,6 +875,9 @@ std::vector<uint8_t> ArchiveReader::ExtractEntry(const std::string& filePath, co
         }
     }
     if (matched == nullptr) return {};
+    if (matched->originalSize > kMaxSingleExtractBytes || matched->packedSize > kMaxSingleExtractBytes) {
+        return {};
+    }
 
     std::ifstream ifs(filePath, std::ios::binary);
     if (!ifs.is_open()) return {};
@@ -924,7 +985,316 @@ std::string ArchiveReader::IndexToJson(const ArchiveIndex& idx) {
     return oss.str();
 }
 
-// Kirikiri TLG5.0 (+ TLG0.0 SDS wrapper) decoder -> 32-bit BGRA BMP bytes for native ArkUI Image display
+// Helper: Wrap 32-bit top-down BGRA pixels into a standard 54-byte BMP buffer
+namespace {
+
+std::vector<uint8_t> EncodeBgraToBmp(const std::vector<uint8_t>& bgra, uint32_t width, uint32_t height) {
+    uint32_t pixelBytes = static_cast<uint32_t>(bgra.size());
+    uint32_t fileBytes = 54 + pixelBytes;
+    std::vector<uint8_t> bmp(fileBytes, 0);
+    bmp[0] = 'B'; bmp[1] = 'M';
+    auto put32 = [&](size_t off, uint32_t v) {
+        bmp[off] = v & 0xFF; bmp[off + 1] = (v >> 8) & 0xFF;
+        bmp[off + 2] = (v >> 16) & 0xFF; bmp[off + 3] = (v >> 24) & 0xFF;
+    };
+    put32(2, fileBytes);
+    put32(10, 54);
+    put32(14, 40);
+    put32(18, width);
+    put32(22, static_cast<uint32_t>(-static_cast<int32_t>(height))); // top-down
+    bmp[26] = 1;
+    bmp[28] = 32;
+    put32(34, pixelBytes);
+    std::memcpy(bmp.data() + 54, bgra.data(), pixelBytes);
+    return bmp;
+}
+
+// Kirikiri TLG6.0 Decoder (used by KirikiriZ / Yuzusoft / modern Steam VNs)
+std::vector<uint8_t> DecodeTlg6ToBmp(const uint8_t* p, size_t remain) {
+    if (remain < 36 || std::memcmp(p, "TLG6.0\x00raw\x1a", 11) != 0) {
+        return {};
+    }
+    uint8_t colors = p[11];
+    uint8_t dataFlag = p[12];
+    uint8_t colorType = p[13];
+    uint8_t externalGolomb = p[14];
+    if ((colors != 1 && colors != 3 && colors != 4) || dataFlag != 0 || colorType != 0 || externalGolomb != 0) {
+        return {};
+    }
+    uint32_t width = ReadLE32(p + 15);
+    uint32_t height = ReadLE32(p + 19);
+    uint32_t maxBitLength = ReadLE32(p + 23);
+    (void)maxBitLength;
+    if (width == 0 || height == 0 || width > 4096 || height > 4096) {
+        return {};
+    }
+
+    constexpr uint32_t kWBlockSize = 8;
+    constexpr uint32_t kHBlockSize = 8;
+    constexpr uint32_t kGolombNCount = 4;
+    static const int kGolombCompressed[kGolombNCount][9] = {
+        { 3, 7, 15, 27, 63, 108, 223, 448, 130 },
+        { 3, 5, 13, 24, 51,  95, 192, 384, 257 },
+        { 2, 5, 12, 21, 39,  86, 155, 320, 384 },
+        { 2, 3,  9, 18, 33,  61, 129, 258, 511 }
+    };
+    uint8_t golombBitLen[kGolombNCount * 2 * 128][kGolombNCount]{};
+    for (int n = 0; n < static_cast<int>(kGolombNCount); ++n) {
+        int a = 0;
+        for (int i = 0; i < 9; ++i) {
+            for (int j = 0; j < kGolombCompressed[n][i]; ++j) {
+                if (a < static_cast<int>(kGolombNCount * 2 * 128)) {
+                    golombBitLen[a++][n] = static_cast<uint8_t>(i);
+                }
+            }
+        }
+    }
+
+    uint32_t xBlockCount = (width - 1) / kWBlockSize + 1;
+    uint32_t yBlockCount = (height - 1) / kHBlockSize + 1;
+    uint32_t mainCount = width / kWBlockSize;
+    uint32_t fraction = width - mainCount * kWBlockSize;
+
+    size_t pos = 27;
+    if (pos + 4 > remain) return {};
+    uint32_t filterBitLen = ReadLE32(p + pos);
+    pos += 4;
+    uint32_t filterByteLen = (filterBitLen + 7) / 8;
+    if (pos + filterByteLen > remain) return {};
+
+    // LZSS decompress filter types (1 byte per 8x8 block)
+    std::vector<uint8_t> filterTypes(static_cast<size_t>(xBlockCount) * yBlockCount, 0);
+    {
+        uint8_t text[4096];
+        for (int i = 0; i < 32; ++i) {
+            for (int j = 0; j < 16; ++j) {
+                for (int k = 0; k < 4; ++k) {
+                    int idx = i * 16 * 4 + j * 4 + k;
+                    if (idx < 4096) text[idx] = static_cast<uint8_t>(i);
+                }
+            }
+        }
+        for (int i = 2048; i < 4096; ++i) text[i] = 0;
+        uint32_t r = 0;
+        size_t sp = 0, dp = 0;
+        uint32_t flags = 0;
+        const uint8_t* src = p + pos;
+        while (sp < filterByteLen && dp < filterTypes.size()) {
+            if (((flags >>= 1) & 256) == 0) {
+                flags = src[sp++] | 0xFF00u;
+                if (sp >= filterByteLen) break;
+            }
+            if (flags & 1) {
+                if (sp + 2 > filterByteLen) break;
+                uint32_t b0 = src[sp++];
+                uint32_t b1 = src[sp++];
+                uint32_t mpos = b0 | ((b1 & 0x0Fu) << 8);
+                uint32_t mlen = ((b1 & 0xF0u) >> 4) + 3;
+                if (mlen == 18 && sp < filterByteLen) mlen += src[sp++];
+                for (uint32_t k = 0; k < mlen && dp < filterTypes.size(); ++k) {
+                    uint8_t c = text[mpos];
+                    mpos = (mpos + 1) & 4095;
+                    filterTypes[dp++] = c;
+                    text[r] = c;
+                    r = (r + 1) & 4095;
+                }
+            } else {
+                uint8_t c = src[sp++];
+                filterTypes[dp++] = c;
+                text[r] = c;
+                r = (r + 1) & 4095;
+            }
+        }
+    }
+    pos += filterByteLen;
+
+    auto decodeGolombLine = [&](uint8_t* pixelBuf, size_t pixelCount, const uint8_t* bitPool, size_t bitPoolBytes) {
+        int n = static_cast<int>(kGolombNCount) - 1;
+        int a = 0;
+        size_t bitPos = 0;
+        auto getBit = [&]() -> int {
+            size_t bi = bitPos >> 3;
+            if (bi >= bitPoolBytes) return 0;
+            int b = (bitPool[bi] >> (bitPos & 7)) & 1;
+            bitPos++;
+            return b;
+        };
+        auto getBits = [&](int count) -> uint32_t {
+            uint32_t v = 0;
+            for (int i = 0; i < count; ++i) {
+                v |= static_cast<uint32_t>(getBit()) << i;
+            }
+            return v;
+        };
+        auto getZeroCount = [&]() -> int {
+            int cnt = 0;
+            while (bitPos < bitPoolBytes * 8) {
+                if (getBit() != 0) break;
+                cnt++;
+                if (cnt > 256) break;
+            }
+            return cnt;
+        };
+
+        int zero = (getBit() == 0) ? 1 : 0;
+        size_t pIdx = 0;
+        while (pIdx < pixelCount && (bitPos >> 3) < bitPoolBytes) {
+            int count = 0;
+            int z = getZeroCount();
+            if (z >= 0) {
+                count = static_cast<int>((1u << z) + getBits(z));
+            }
+            if (zero) {
+                for (int i = 0; i < count && pIdx < pixelCount; ++i) {
+                    pixelBuf[pIdx * 4] = 0;
+                    pIdx++;
+                }
+            } else {
+                for (int i = 0; i < count && pIdx < pixelCount; ++i) {
+                    int b = getZeroCount();
+                    int k = golombBitLen[std::min(a, static_cast<int>(kGolombNCount * 2 * 128 - 1))][n];
+                    int v = static_cast<int>((b << k) + getBits(k));
+                    int sign = (v & 1) - 1;
+                    v >>= 1;
+                    a += v;
+                    int8_t val = static_cast<int8_t>(((v ^ sign) + sign + 1));
+                    pixelBuf[pIdx * 4] = static_cast<uint8_t>(val);
+                    pIdx++;
+                    if (--n < 0) {
+                        a >>= 1;
+                        n = static_cast<int>(kGolombNCount) - 1;
+                    }
+                }
+            }
+            zero ^= 1;
+        }
+    };
+
+    auto applyColorFilter = [](uint32_t px, int code) -> uint32_t {
+        uint8_t b = px & 0xFF;
+        uint8_t g = (px >> 8) & 0xFF;
+        uint8_t r = (px >> 16) & 0xFF;
+        uint8_t a = (px >> 24) & 0xFF;
+        switch (code & 0x0F) {
+            case 0: break;
+            case 1: b += g; r += g; break;
+            case 2: g += b; r += g; break;
+            case 3: g += r; b += g; break;
+            case 4: b += r; g += b; r += g; break;
+            case 5: b += r; g += b; break;
+            case 6: b += g; break;
+            case 7: g += b; break;
+            case 8: r += g; break;
+            case 9: r += b; g += r; b += g; break;
+            case 10: r += b; g += r; break;
+            case 11: g += r; b += r; break;
+            case 12: g += r; b += g; r += b; break;
+            case 13: b += g; r += b; g += r; break;
+            case 14: g += b; r += g; b += r; break;
+            case 15: b += (g << 1); r += (g << 1); break;
+        }
+        return static_cast<uint32_t>(b) | (static_cast<uint32_t>(g) << 8) |
+               (static_cast<uint32_t>(r) << 16) | (static_cast<uint32_t>(a) << 24);
+    };
+
+    auto medChannel = [](uint8_t a, uint8_t b, uint8_t c) -> uint8_t {
+        int maxAB = std::max(a, b);
+        int minAB = std::min(a, b);
+        if (c >= maxAB) return static_cast<uint8_t>(minAB);
+        if (c <= minAB) return static_cast<uint8_t>(maxAB);
+        return static_cast<uint8_t>(a + b - c);
+    };
+
+    auto medPixel = [&](uint32_t a, uint32_t b, uint32_t c) -> uint32_t {
+        uint8_t r0 = medChannel(a & 0xFF, b & 0xFF, c & 0xFF);
+        uint8_t r1 = medChannel((a >> 8) & 0xFF, (b >> 8) & 0xFF, (c >> 8) & 0xFF);
+        uint8_t r2 = medChannel((a >> 16) & 0xFF, (b >> 16) & 0xFF, (c >> 16) & 0xFF);
+        uint8_t r3 = medChannel((a >> 24) & 0xFF, (b >> 24) & 0xFF, (c >> 24) & 0xFF);
+        return static_cast<uint32_t>(r0) | (static_cast<uint32_t>(r1) << 8) |
+               (static_cast<uint32_t>(r2) << 16) | (static_cast<uint32_t>(r3) << 24);
+    };
+
+    auto avgPixel = [](uint32_t a, uint32_t b) -> uint32_t {
+        uint8_t r0 = static_cast<uint8_t>((((a & 0xFF) + (b & 0xFF)) >> 1));
+        uint8_t r1 = static_cast<uint8_t>(((((a >> 8) & 0xFF) + ((b >> 8) & 0xFF)) >> 1));
+        uint8_t r2 = static_cast<uint8_t>(((((a >> 16) & 0xFF) + ((b >> 16) & 0xFF)) >> 1));
+        uint8_t r3 = static_cast<uint8_t>(((((a >> 24) & 0xFF) + ((b >> 24) & 0xFF)) >> 1));
+        return static_cast<uint32_t>(r0) | (static_cast<uint32_t>(r1) << 8) |
+               (static_cast<uint32_t>(r2) << 16) | (static_cast<uint32_t>(r3) << 24);
+    };
+
+    auto addBytes = [](uint32_t x, uint32_t y) -> uint32_t {
+        uint8_t r0 = static_cast<uint8_t>((x & 0xFF) + (y & 0xFF));
+        uint8_t r1 = static_cast<uint8_t>(((x >> 8) & 0xFF) + ((y >> 8) & 0xFF));
+        uint8_t r2 = static_cast<uint8_t>(((x >> 16) & 0xFF) + ((y >> 16) & 0xFF));
+        uint8_t r3 = static_cast<uint8_t>(((x >> 24) & 0xFF) + ((y >> 24) & 0xFF));
+        return static_cast<uint32_t>(r0) | (static_cast<uint32_t>(r1) << 8) |
+               (static_cast<uint32_t>(r2) << 16) | (static_cast<uint32_t>(r3) << 24);
+    };
+
+    std::vector<uint8_t> bgra(static_cast<size_t>(width) * height * 4, 0);
+    std::vector<uint32_t> pixelBuf(static_cast<size_t>(width) * kHBlockSize, 0);
+    std::vector<uint32_t> prevLine(width, 0);
+
+    for (uint32_t y = 0; y < height; y += kHBlockSize) {
+        uint32_t yLim = std::min<uint32_t>(y + kHBlockSize, height);
+        uint32_t curH = yLim - y;
+        std::fill(pixelBuf.begin(), pixelBuf.end(), 0);
+        size_t pxCount = static_cast<size_t>(width) * curH;
+
+        for (uint8_t c = 0; c < colors; ++c) {
+            if (pos + 4 > remain) return {};
+            uint32_t bitLen = ReadLE32(p + pos);
+            pos += 4;
+            int method = static_cast<int>((bitLen >> 30) & 3);
+            bitLen &= 0x3FFFFFFFu;
+            uint32_t byteLen = (bitLen + 7) / 8;
+            if (pos + byteLen > remain) return {};
+            if (method == 0) {
+                decodeGolombLine(reinterpret_cast<uint8_t*>(pixelBuf.data()) + c, pxCount, p + pos, byteLen);
+            }
+            pos += byteLen;
+        }
+
+        const uint8_t* ftRow = filterTypes.data() + static_cast<size_t>(y / kHBlockSize) * xBlockCount;
+        for (uint32_t yy = 0; yy < curH; ++yy) {
+            uint32_t* curLine = reinterpret_cast<uint32_t*>(bgra.data() + static_cast<size_t>(y + yy) * width * 4);
+            const uint32_t* srcRow = pixelBuf.data() + static_cast<size_t>(yy) * width;
+            uint32_t x = 0;
+            uint32_t prevPx = 0;
+            uint32_t prevUp = 0;
+            for (uint32_t bx = 0; bx < xBlockCount; ++bx) {
+                uint8_t ft = ftRow[bx];
+                int filterCode = ft >> 1;
+                bool useAvg = (ft & 1) != 0;
+                uint32_t bw = (bx < mainCount) ? kWBlockSize : fraction;
+                for (uint32_t k = 0; k < bw && x < width; ++k, ++x) {
+                    uint32_t up = prevLine[x];
+                    uint32_t pred = useAvg ? avgPixel(prevPx, up) : medPixel(prevPx, up, prevUp);
+                    uint32_t resid = applyColorFilter(srcRow[x], filterCode);
+                    uint32_t px = addBytes(pred, resid);
+                    if (colors == 3) {
+                        px = (px & 0x00FFFFFFu) | 0xFF000000u;
+                    } else if (colors == 1) {
+                        uint8_t lum = px & 0xFF;
+                        px = static_cast<uint32_t>(lum) | (static_cast<uint32_t>(lum) << 8) |
+                             (static_cast<uint32_t>(lum) << 16) | 0xFF000000u;
+                    }
+                    curLine[x] = px;
+                    prevUp = up;
+                    prevPx = px;
+                }
+            }
+            std::memcpy(prevLine.data(), curLine, static_cast<size_t>(width) * sizeof(uint32_t));
+        }
+    }
+
+    return EncodeBgraToBmp(bgra, width, height);
+}
+
+} // namespace
+
+// Kirikiri TLG5.0 / TLG6.0 (+ TLG0.0 SDS wrapper) decoder -> 32-bit BGRA BMP bytes for native ArkUI Image display
 std::vector<uint8_t> ArchiveReader::DecodeTlgToBmp(const uint8_t* data, size_t len) {
     if (data == nullptr || len < 26) {
         return {};
@@ -940,6 +1310,11 @@ std::vector<uint8_t> ArchiveReader::DecodeTlgToBmp(const uint8_t* data, size_t l
         if (rawLen > 0 && rawLen < remain) {
             remain = rawLen;
         }
+    }
+
+    // Dispatch TLG6.0 (modern KirikiriZ / Yuzusoft CGs & sprites)
+    if (remain >= 36 && std::memcmp(p, "TLG6.0\x00raw\x1a", 11) == 0) {
+        return DecodeTlg6ToBmp(p, remain);
     }
 
     // Verify TLG5.0\0raw\x1a signature
@@ -1053,25 +1428,7 @@ std::vector<uint8_t> ArchiveReader::DecodeTlgToBmp(const uint8_t* data, size_t l
         }
     }
 
-    // Wrap into standard 54-byte top-down 32-bit BGRA BMP
-    uint32_t pixelBytes = static_cast<uint32_t>(bgra.size());
-    uint32_t fileBytes = 54 + pixelBytes;
-    std::vector<uint8_t> bmp(fileBytes, 0);
-    bmp[0] = 'B'; bmp[1] = 'M';
-    auto put32 = [&](size_t off, uint32_t v) {
-        bmp[off] = v & 0xFF; bmp[off+1] = (v >> 8) & 0xFF;
-        bmp[off+2] = (v >> 16) & 0xFF; bmp[off+3] = (v >> 24) & 0xFF;
-    };
-    put32(2, fileBytes);
-    put32(10, 54);
-    put32(14, 40);
-    put32(18, width);
-    put32(22, static_cast<uint32_t>(-static_cast<int32_t>(height))); // top-down
-    bmp[26] = 1; // planes
-    bmp[28] = 32; // bpp
-    put32(34, pixelBytes);
-    std::memcpy(bmp.data() + 54, bgra.data(), pixelBytes);
-    return bmp;
+    return EncodeBgraToBmp(bgra, width, height);
 }
 
 // =========================================================================
@@ -1425,6 +1782,464 @@ std::string ArchiveReader::ParsePsbScenarioToKag(const uint8_t* data, size_t len
     if (emittedLines == 0) return {};
     kag << "[end]\n";
     return kag.str();
+}
+
+// =========================================================================
+// 6B. Ren'Py Compiled .rpyc (RENPY RPC2 + Pickle AST) Safe Decompiler -> .rpy
+// =========================================================================
+namespace {
+
+struct RpycVal {
+    enum Kind { V_NONE, V_BOOL, V_INT, V_STR, V_SEQ, V_DICT, V_OBJ, V_MARK };
+    Kind kind = V_NONE;
+    bool boolVal = false;
+    int64_t intVal = 0;
+    std::string strVal; // Also stores class name for V_OBJ
+    std::vector<RpycVal> seqVal;
+    std::vector<std::pair<std::string, RpycVal>> dictVal;
+
+    const RpycVal* GetAttr(const std::string& key) const {
+        for (const auto& kv : dictVal) {
+            if (kv.first == key) return &kv.second;
+        }
+        return nullptr;
+    }
+};
+
+bool ParseRpycPickleAst(const std::vector<uint8_t>& buf, RpycVal& outRoot) {
+    std::vector<RpycVal> stack;
+    std::unordered_map<uint32_t, RpycVal> memo;
+    size_t pos = 0;
+    size_t ops = 0;
+
+    auto pop = [&]() -> RpycVal {
+        if (stack.empty()) return RpycVal{};
+        RpycVal v = std::move(stack.back());
+        stack.pop_back();
+        return v;
+    };
+
+    auto popToMark = [&]() -> std::vector<RpycVal> {
+        std::vector<RpycVal> items;
+        while (!stack.empty() && stack.back().kind != RpycVal::V_MARK) {
+            items.push_back(std::move(stack.back()));
+            stack.pop_back();
+        }
+        if (!stack.empty() && stack.back().kind == RpycVal::V_MARK) {
+            stack.pop_back();
+        }
+        std::reverse(items.begin(), items.end());
+        return items;
+    };
+
+    auto readLine = [&]() -> std::string {
+        size_t start = pos;
+        while (pos < buf.size() && buf[pos] != '\n') pos++;
+        std::string s(reinterpret_cast<const char*>(buf.data() + start), pos - start);
+        if (pos < buf.size()) pos++;
+        if (!s.empty() && s.back() == '\r') s.pop_back();
+        return s;
+    };
+
+    while (pos < buf.size() && ops++ < 500000) {
+        uint8_t op = buf[pos++];
+        switch (op) {
+            case 0x80: if (pos < buf.size()) pos++; break; // PROTO
+            case 0x95: pos += 8; break; // FRAME
+            case '(': { RpycVal m; m.kind = RpycVal::V_MARK; stack.push_back(std::move(m)); break; }
+            case 'N': { stack.push_back(RpycVal{}); break; }
+            case 0x88: { RpycVal b; b.kind = RpycVal::V_BOOL; b.boolVal = true; stack.push_back(std::move(b)); break; }
+            case 0x89: { RpycVal b; b.kind = RpycVal::V_BOOL; b.boolVal = false; stack.push_back(std::move(b)); break; }
+            case '}': { RpycVal d; d.kind = RpycVal::V_DICT; stack.push_back(std::move(d)); break; }
+            case ']': { RpycVal l; l.kind = RpycVal::V_SEQ; stack.push_back(std::move(l)); break; }
+            case ')': { RpycVal t; t.kind = RpycVal::V_SEQ; stack.push_back(std::move(t)); break; }
+            case 'K': {
+                if (pos >= buf.size()) return false;
+                RpycVal v; v.kind = RpycVal::V_INT; v.intVal = buf[pos++];
+                stack.push_back(std::move(v));
+                break;
+            }
+            case 'M': {
+                if (pos + 2 > buf.size()) return false;
+                RpycVal v; v.kind = RpycVal::V_INT; v.intVal = ReadLE16(buf.data() + pos);
+                pos += 2;
+                stack.push_back(std::move(v));
+                break;
+            }
+            case 'J': {
+                if (pos + 4 > buf.size()) return false;
+                RpycVal v; v.kind = RpycVal::V_INT; v.intVal = static_cast<int32_t>(ReadLE32(buf.data() + pos));
+                pos += 4;
+                stack.push_back(std::move(v));
+                break;
+            }
+            case 'G': { // BINFLOAT (8 bytes)
+                if (pos + 8 > buf.size()) return false;
+                pos += 8;
+                stack.push_back(RpycVal{});
+                break;
+            }
+            case 0x8A: { // LONG1
+                if (pos >= buf.size()) return false;
+                uint8_t n = buf[pos++];
+                if (pos + n > buf.size()) return false;
+                int64_t val = 0;
+                for (uint8_t i = 0; i < n && i < 8; ++i) val |= static_cast<int64_t>(buf[pos + i]) << (i * 8);
+                pos += n;
+                RpycVal v; v.kind = RpycVal::V_INT; v.intVal = val;
+                stack.push_back(std::move(v));
+                break;
+            }
+            case 0x8C: // SHORT_BINUNICODE
+            case 'C':  // SHORT_BINBYTES
+            case 'U': { // SHORT_BINSTRING
+                if (pos >= buf.size()) return false;
+                uint8_t n = buf[pos++];
+                if (pos + n > buf.size()) return false;
+                RpycVal v; v.kind = RpycVal::V_STR;
+                v.strVal.assign(reinterpret_cast<const char*>(buf.data() + pos), n);
+                pos += n;
+                stack.push_back(std::move(v));
+                break;
+            }
+            case 'X': // BINUNICODE
+            case 'B': // BINBYTES
+            case 'T': { // BINSTRING
+                if (pos + 4 > buf.size()) return false;
+                uint32_t n = ReadLE32(buf.data() + pos);
+                pos += 4;
+                if (pos + n > buf.size()) return false;
+                RpycVal v; v.kind = RpycVal::V_STR;
+                v.strVal.assign(reinterpret_cast<const char*>(buf.data() + pos), n);
+                pos += n;
+                stack.push_back(std::move(v));
+                break;
+            }
+            case 0x8D: // BINUNICODE8
+            case 0x8E: { // BINBYTES8
+                if (pos + 8 > buf.size()) return false;
+                uint64_t n = ReadLE64(buf.data() + pos);
+                pos += 8;
+                if (n > 8 * 1024 * 1024 || pos + n > buf.size()) return false;
+                RpycVal v; v.kind = RpycVal::V_STR;
+                v.strVal.assign(reinterpret_cast<const char*>(buf.data() + pos), static_cast<size_t>(n));
+                pos += static_cast<size_t>(n);
+                stack.push_back(std::move(v));
+                break;
+            }
+            case 0x85: { auto a = pop(); RpycVal t; t.kind = RpycVal::V_SEQ; t.seqVal.push_back(std::move(a)); stack.push_back(std::move(t)); break; }
+            case 0x86: { auto b = pop(); auto a = pop(); RpycVal t; t.kind = RpycVal::V_SEQ; t.seqVal.push_back(std::move(a)); t.seqVal.push_back(std::move(b)); stack.push_back(std::move(t)); break; }
+            case 0x87: { auto c = pop(); auto b = pop(); auto a = pop(); RpycVal t; t.kind = RpycVal::V_SEQ; t.seqVal.push_back(std::move(a)); t.seqVal.push_back(std::move(b)); t.seqVal.push_back(std::move(c)); stack.push_back(std::move(t)); break; }
+            case 't': { RpycVal t; t.kind = RpycVal::V_SEQ; t.seqVal = popToMark(); stack.push_back(std::move(t)); break; }
+            case 'l': { RpycVal l; l.kind = RpycVal::V_SEQ; l.seqVal = popToMark(); stack.push_back(std::move(l)); break; }
+            case 'd': {
+                auto items = popToMark();
+                RpycVal d; d.kind = RpycVal::V_DICT;
+                for (size_t i = 0; i + 1 < items.size(); i += 2) {
+                    d.dictVal.emplace_back(items[i].strVal, std::move(items[i + 1]));
+                }
+                stack.push_back(std::move(d));
+                break;
+            }
+            case 'a': {
+                auto item = pop();
+                if (!stack.empty() && stack.back().kind == RpycVal::V_SEQ) stack.back().seqVal.push_back(std::move(item));
+                break;
+            }
+            case 'e': {
+                auto items = popToMark();
+                if (!stack.empty() && stack.back().kind == RpycVal::V_SEQ) {
+                    for (auto& it : items) stack.back().seqVal.push_back(std::move(it));
+                }
+                break;
+            }
+            case 's': {
+                auto val = pop(); auto key = pop();
+                if (!stack.empty() && (stack.back().kind == RpycVal::V_DICT || stack.back().kind == RpycVal::V_OBJ)) {
+                    stack.back().dictVal.emplace_back(key.strVal, std::move(val));
+                }
+                break;
+            }
+            case 'u': {
+                auto items = popToMark();
+                if (!stack.empty() && (stack.back().kind == RpycVal::V_DICT || stack.back().kind == RpycVal::V_OBJ)) {
+                    for (size_t i = 0; i + 1 < items.size(); i += 2) {
+                        stack.back().dictVal.emplace_back(items[i].strVal, std::move(items[i + 1]));
+                    }
+                }
+                break;
+            }
+            case 'q': {
+                if (pos >= buf.size()) return false;
+                uint32_t idx = buf[pos++];
+                if (!stack.empty()) memo[idx] = stack.back();
+                break;
+            }
+            case 'r': {
+                if (pos + 4 > buf.size()) return false;
+                uint32_t idx = ReadLE32(buf.data() + pos);
+                pos += 4;
+                if (!stack.empty()) memo[idx] = stack.back();
+                break;
+            }
+            case 0x94: {
+                uint32_t idx = static_cast<uint32_t>(memo.size());
+                if (!stack.empty()) memo[idx] = stack.back();
+                break;
+            }
+            case 'h': {
+                if (pos >= buf.size()) return false;
+                uint32_t idx = buf[pos++];
+                stack.push_back(memo[idx]);
+                break;
+            }
+            case 'j': {
+                if (pos + 4 > buf.size()) return false;
+                uint32_t idx = ReadLE32(buf.data() + pos);
+                pos += 4;
+                stack.push_back(memo[idx]);
+                break;
+            }
+            case 'c': { // GLOBAL
+                std::string mod = readLine();
+                std::string cls = readLine();
+                RpycVal g; g.kind = RpycVal::V_OBJ; g.strVal = mod + "." + cls;
+                stack.push_back(std::move(g));
+                break;
+            }
+            case 0x93: { // STACK_GLOBAL
+                auto cls = pop(); auto mod = pop();
+                RpycVal g; g.kind = RpycVal::V_OBJ; g.strVal = mod.strVal + "." + cls.strVal;
+                stack.push_back(std::move(g));
+                break;
+            }
+            case 0x81: // NEWOBJ
+            case 'R': { // REDUCE
+                auto args = pop();
+                auto cls = pop();
+                RpycVal inst;
+                inst.kind = RpycVal::V_OBJ;
+                inst.strVal = cls.strVal;
+                if (args.kind == RpycVal::V_SEQ) inst.seqVal = std::move(args.seqVal);
+                stack.push_back(std::move(inst));
+                break;
+            }
+            case 0x92: { // NEWOBJ_EX
+                auto kwargs = pop(); auto args = pop(); auto cls = pop();
+                (void)kwargs;
+                RpycVal inst;
+                inst.kind = RpycVal::V_OBJ;
+                inst.strVal = cls.strVal;
+                if (args.kind == RpycVal::V_SEQ) inst.seqVal = std::move(args.seqVal);
+                stack.push_back(std::move(inst));
+                break;
+            }
+            case 'b': { // BUILD
+                auto state = pop();
+                if (!stack.empty()) {
+                    RpycVal& obj = stack.back();
+                    if (state.kind == RpycVal::V_DICT) {
+                        for (auto& kv : state.dictVal) obj.dictVal.push_back(std::move(kv));
+                    } else if (state.kind == RpycVal::V_SEQ && !state.seqVal.empty()) {
+                        for (auto& part : state.seqVal) {
+                            if (part.kind == RpycVal::V_DICT) {
+                                for (auto& kv : part.dictVal) obj.dictVal.push_back(std::move(kv));
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+            case '0': pop(); break; // POP
+            case '1': popToMark(); break; // POP_MARK
+            case '2': if (!stack.empty()) stack.push_back(stack.back()); break; // DUP
+            case 'I': {
+                std::string s = readLine();
+                RpycVal v; v.kind = RpycVal::V_INT;
+                try { v.intVal = std::stoll(s); } catch (...) {}
+                stack.push_back(std::move(v));
+                break;
+            }
+            case 'S':
+            case 'V': {
+                RpycVal v; v.kind = RpycVal::V_STR; v.strVal = readLine();
+                stack.push_back(std::move(v));
+                break;
+            }
+            case '.': { // STOP
+                if (!stack.empty()) {
+                    outRoot = std::move(stack.back());
+                    return true;
+                }
+                return false;
+            }
+            default:
+                // Safely bail on unsupported exotic opcodes without crashing
+                if (!stack.empty()) {
+                    outRoot = std::move(stack.back());
+                    return true;
+                }
+                return false;
+        }
+    }
+    return false;
+}
+
+std::string EscapeRpyQuotes(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (char c : s) {
+        if (c == '"') out += "\\\"";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') {}
+        else out.push_back(c);
+    }
+    return out;
+}
+
+void EmitRpycAstNode(const RpycVal& node, std::ostringstream& out, int& emitted, int depth) {
+    if (depth > 20 || emitted > 12000) return;
+    if (node.kind == RpycVal::V_SEQ) {
+        for (const auto& ch : node.seqVal) {
+            EmitRpycAstNode(ch, out, emitted, depth + 1);
+        }
+        return;
+    }
+    if (node.kind != RpycVal::V_OBJ) return;
+
+    const std::string& cls = node.strVal;
+    if (cls.find(".Label") != std::string::npos) {
+        const auto* name = node.GetAttr("name");
+        if (name != nullptr && name->kind == RpycVal::V_STR && !name->strVal.empty()) {
+            out << "label " << name->strVal << ":\n";
+        }
+        const auto* block = node.GetAttr("block");
+        if (block != nullptr) EmitRpycAstNode(*block, out, emitted, depth + 1);
+    } else if (cls.find(".Say") != std::string::npos) {
+        const auto* who = node.GetAttr("who");
+        const auto* what = node.GetAttr("what");
+        if (what != nullptr && what->kind == RpycVal::V_STR && !what->strVal.empty()) {
+            if (who != nullptr && who->kind == RpycVal::V_STR && !who->strVal.empty()) {
+                out << "    " << who->strVal << " \"" << EscapeRpyQuotes(what->strVal) << "\"\n";
+            } else {
+                out << "    \"" << EscapeRpyQuotes(what->strVal) << "\"\n";
+            }
+            emitted++;
+        }
+    } else if (cls.find(".Scene") != std::string::npos || cls.find(".Show") != std::string::npos) {
+        const auto* imspec = node.GetAttr("imspec");
+        if (imspec != nullptr && imspec->kind == RpycVal::V_SEQ && !imspec->seqVal.empty()) {
+            const auto& nameTuple = imspec->seqVal[0];
+            std::string img;
+            if (nameTuple.kind == RpycVal::V_SEQ) {
+                for (size_t i = 0; i < nameTuple.seqVal.size(); ++i) {
+                    if (nameTuple.seqVal[i].kind == RpycVal::V_STR) {
+                        if (!img.empty()) img += " ";
+                        img += nameTuple.seqVal[i].strVal;
+                    }
+                }
+            }
+            if (!img.empty()) {
+                bool isScene = cls.find(".Scene") != std::string::npos;
+                out << (isScene ? "    scene " : "    show ") << img << "\n";
+                emitted++;
+            }
+        }
+    } else if (cls.find(".Hide") != std::string::npos) {
+        out << "    hide chara\n";
+    } else if (cls.find(".Jump") != std::string::npos) {
+        const auto* target = node.GetAttr("target");
+        if (target != nullptr && target->kind == RpycVal::V_STR && !target->strVal.empty()) {
+            out << "    jump " << target->strVal << "\n";
+        }
+    } else if (cls.find(".Call") != std::string::npos) {
+        const auto* label = node.GetAttr("label");
+        if (label != nullptr && label->kind == RpycVal::V_STR && !label->strVal.empty()) {
+            out << "    call " << label->strVal << "\n";
+        }
+    } else if (cls.find(".Return") != std::string::npos) {
+        out << "    return\n";
+    } else if (cls.find(".Menu") != std::string::npos) {
+        const auto* items = node.GetAttr("items");
+        if (items != nullptr && items->kind == RpycVal::V_SEQ && !items->seqVal.empty()) {
+            out << "    menu:\n";
+            int idx = 0;
+            for (const auto& it : items->seqVal) {
+                if (it.kind == RpycVal::V_SEQ && !it.seqVal.empty() && it.seqVal[0].kind == RpycVal::V_STR) {
+                    out << "        \"" << EscapeRpyQuotes(it.seqVal[0].strVal) << "\":\n";
+                    out << "            jump menu_opt_" << emitted << "_" << idx << "\n";
+                    idx++;
+                }
+            }
+            idx = 0;
+            for (const auto& it : items->seqVal) {
+                if (it.kind == RpycVal::V_SEQ && it.seqVal.size() >= 3) {
+                    out << "label menu_opt_" << emitted << "_" << idx << ":\n";
+                    EmitRpycAstNode(it.seqVal[2], out, emitted, depth + 1);
+                    idx++;
+                }
+            }
+            emitted++;
+        }
+    } else if (cls.find(".UserStatement") != std::string::npos) {
+        const auto* line = node.GetAttr("line");
+        if (line != nullptr && line->kind == RpycVal::V_STR) {
+            const std::string& s = line->strVal;
+            if (s.rfind("play music", 0) == 0 || s.rfind("play sound", 0) == 0 ||
+                s.rfind("stop music", 0) == 0 || s.rfind("voice ", 0) == 0) {
+                out << "    " << s << "\n";
+            }
+        }
+    } else if (cls.find(".If") != std::string::npos) {
+        const auto* entries = node.GetAttr("entries");
+        if (entries != nullptr && entries->kind == RpycVal::V_SEQ) {
+            for (const auto& ent : entries->seqVal) {
+                if (ent.kind == RpycVal::V_SEQ && ent.seqVal.size() >= 2) {
+                    EmitRpycAstNode(ent.seqVal[1], out, emitted, depth + 1);
+                }
+            }
+        }
+    }
+}
+
+} // namespace
+
+std::string ArchiveReader::ParseRpycScenarioToRpy(const uint8_t* data, size_t len) {
+    if (data == nullptr || len < 16) return {};
+    std::vector<uint8_t> pickleBytes;
+
+    // RENPY RPC2 multi-slot header: "RENPY RPC2" (10 bytes) followed by [slot:u32, start:u32, length:u32]...
+    if (len >= 22 && std::memcmp(data, "RENPY RPC2", 10) == 0) {
+        size_t pos = 10;
+        while (pos + 12 <= len) {
+            uint32_t slot = ReadLE32(data + pos);
+            uint32_t start = ReadLE32(data + pos + 4);
+            uint32_t slen = ReadLE32(data + pos + 8);
+            pos += 12;
+            if (slot == 0) break;
+            if (slot == 1 && static_cast<size_t>(start) + slen <= len) {
+                pickleBytes = SteamCrypto::DecompressZlibOrGzip(data + start, slen);
+                break;
+            }
+        }
+    } else {
+        // Legacy rpyc v1: direct zlib stream
+        pickleBytes = SteamCrypto::DecompressZlibOrGzip(data, len);
+    }
+
+    if (pickleBytes.empty()) return {};
+    RpycVal root;
+    if (!ParseRpycPickleAst(pickleBytes, root)) return {};
+
+    std::ostringstream out;
+    int emitted = 0;
+    // Standard Ren'Py rpyc slot 1 root is tuple (metadata_dict, stmts_list)
+    if (root.kind == RpycVal::V_SEQ && root.seqVal.size() >= 2) {
+        EmitRpycAstNode(root.seqVal[1], out, emitted, 0);
+    } else {
+        EmitRpycAstNode(root, out, emitted, 0);
+    }
+    return emitted > 0 ? out.str() : std::string{};
 }
 
 // =========================================================================

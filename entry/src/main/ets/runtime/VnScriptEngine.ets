@@ -22,7 +22,10 @@ export interface VnCallFrame {
 export class VnScriptCompiler {
   static detectDialect(scriptText: string, filename: string = ''): string {
     const lowerName = filename.toLowerCase();
-    if (lowerName.endsWith('.rpy')) {
+    if (lowerName.endsWith('.ast') || /^\s*ast\s*=\s*\{/m.test(scriptText) || /^\s*block_\d+\s*=\s*\{/m.test(scriptText)) {
+      return 'artemis';
+    }
+    if (lowerName.endsWith('.rpy') || lowerName.endsWith('.rpyc')) {
       return 'renpy';
     }
     if (lowerName.endsWith('0.txt') || lowerName.endsWith('.ons') || lowerName.endsWith('nscript.dat')) {
@@ -42,6 +45,9 @@ export class VnScriptCompiler {
 
   static compile(scriptText: string, filename: string = ''): VnScriptCommand[] {
     const dialect = VnScriptCompiler.detectDialect(scriptText, filename);
+    if (dialect === 'artemis') {
+      return VnScriptCompiler.compileArtemisAst(scriptText);
+    }
     if (dialect === 'renpy') {
       return VnScriptCompiler.compileRenPy(scriptText);
     }
@@ -534,6 +540,177 @@ export class VnScriptCompiler {
         cmd.text = text;
         commands.push(cmd);
       }
+    }
+    return commands;
+  }
+
+  // Artemis Engine (.ast Lua table scenarios — ATRI, GINKA, 9-nine-, ISLAND, Harmonia)
+  static compileArtemisAst(scriptText: string): VnScriptCommand[] {
+    const commands: VnScriptCommand[] = [];
+    const lines = scriptText.split(/\r?\n/);
+    let currentSpeaker = '';
+    let inCnBlock = false;
+    let inJaBlock = false;
+    let hasCnInBlock = false;
+    let pendingJaLine = '';
+    let pendingChoices: VnChoiceOption[] = [];
+
+    const flushPendingJa = (): void => {
+      if (!hasCnInBlock && pendingJaLine.length > 0) {
+        const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.DIALOGUE);
+        cmd.speaker = currentSpeaker;
+        cmd.text = pendingJaLine;
+        commands.push(cmd);
+      }
+      pendingJaLine = '';
+      hasCnInBlock = false;
+    };
+
+    const flushChoices = (): void => {
+      if (pendingChoices.length > 0) {
+        const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.CHOICE);
+        cmd.choices = pendingChoices.slice();
+        commands.push(cmd);
+        pendingChoices = [];
+      }
+    };
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (line.length === 0 || line.startsWith('--')) {
+        continue;
+      }
+
+      const blockM = /^(block_\d+)\s*=\s*\{/.exec(line);
+      if (blockM !== null) {
+        flushPendingJa();
+        flushChoices();
+        inCnBlock = false;
+        inJaBlock = false;
+        currentSpeaker = '';
+        const lbl = VnScriptCompiler.makeCmd(commands.length, VnCommandType.LABEL);
+        lbl.targetLabel = blockM[1];
+        commands.push(lbl);
+        continue;
+      }
+
+      // Background: {"bg", file="bg01", ...}
+      if (line.includes('"bg"') || line.includes("'bg'")) {
+        const fileM = /file\s*=\s*"([^"]+)"/.exec(line);
+        if (fileM !== null) {
+          const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.BACKGROUND);
+          cmd.asset = fileM[1];
+          commands.push(cmd);
+        }
+        continue;
+      }
+
+      // Character sprite: {"fg", ch="atri", file="atri_01", ...}
+      if (line.includes('"fg"') || line.includes("'fg'")) {
+        const fileM = /file\s*=\s*"([^"]+)"/.exec(line);
+        if (fileM !== null) {
+          const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.SPRITE);
+          cmd.asset = fileM[1];
+          const mxM = /mx\s*=\s*(-?\d+)/.exec(line);
+          if (mxM !== null) {
+            const mx = parseInt(mxM[1], 10);
+            cmd.slot = mx < -100 ? 'left' : (mx > 100 ? 'right' : 'center');
+          } else {
+            cmd.slot = 'center';
+          }
+          commands.push(cmd);
+        } else if (line.includes('mode=-2') || line.includes('mode = -2')) {
+          commands.push(VnScriptCompiler.makeCmd(commands.length, VnCommandType.CLEAR_SPRITES));
+        }
+        continue;
+      }
+
+      // BGM / SE / Voice
+      if (line.includes('"bgm"')) {
+        const fileM = /file\s*=\s*"([^"]+)"/.exec(line);
+        if (fileM !== null) {
+          const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.BGM);
+          cmd.asset = fileM[1];
+          commands.push(cmd);
+        } else if (line.includes('stop')) {
+          commands.push(VnScriptCompiler.makeCmd(commands.length, VnCommandType.STOP_BGM));
+        }
+        continue;
+      }
+      if (line.includes('"se"')) {
+        const fileM = /file\s*=\s*"([^"]+)"/.exec(line);
+        if (fileM !== null) {
+          const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.SE);
+          cmd.asset = fileM[1];
+          commands.push(cmd);
+        }
+        continue;
+      }
+      if (line.includes('"vo"')) {
+        const fileM = /file\s*=\s*"([^"]+)"/.exec(line);
+        if (fileM !== null) {
+          const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.VOICE);
+          cmd.asset = fileM[1];
+          commands.push(cmd);
+        }
+        continue;
+      }
+
+      // Choices: {"select", ...} or linkback / label choices
+      if (line.includes('"select"') && line.includes('text=')) {
+        const tM = /text\s*=\s*"([^"]+)"/.exec(line);
+        const lM = /label\s*=\s*"([^"]+)"/.exec(line);
+        if (tM !== null) {
+          pendingChoices.push({
+            text: tM[1],
+            targetLabel: lM !== null ? lM[1] : '',
+            conditionVar: ''
+          });
+        }
+        continue;
+      }
+
+      // Language sections inside text = { cn = { ... }, ja = { ... } }
+      if (/^(cn|zh|chs)\s*=\s*\{/.test(line)) {
+        inCnBlock = true;
+        inJaBlock = false;
+        continue;
+      }
+      if (/^(ja|jp|en)\s*=\s*\{/.test(line)) {
+        inCnBlock = false;
+        inJaBlock = true;
+        continue;
+      }
+
+      // Speaker name: name = { "亚托莉" } or {"name", name="亚托莉"}
+      const nameM = /name\s*=\s*\{\s*"([^"]+)"/.exec(line) ?? /name\s*=\s*"([^"]+)"/.exec(line);
+      if (nameM !== null) {
+        currentSpeaker = nameM[1];
+        continue;
+      }
+
+      // Quoted dialogue text string inside cn/ja/en block
+      const strM = /^"([^"]{2,})"\s*,?$/.exec(line);
+      if (strM !== null) {
+        const clean = strM[1].replace(/\\n/g, '\n').trim();
+        if (clean.length > 0 && !clean.startsWith('block_') && !clean.startsWith('vo_')) {
+          if (inCnBlock) {
+            hasCnInBlock = true;
+            const cmd = VnScriptCompiler.makeCmd(commands.length, VnCommandType.DIALOGUE);
+            cmd.speaker = currentSpeaker;
+            cmd.text = clean;
+            commands.push(cmd);
+          } else if (inJaBlock || (!inCnBlock && !inJaBlock)) {
+            pendingJaLine = pendingJaLine.length > 0 ? `${pendingJaLine}\n${clean}` : clean;
+          }
+        }
+      }
+    }
+
+    flushPendingJa();
+    flushChoices();
+    if (commands.length > 0) {
+      commands.push(VnScriptCompiler.makeCmd(commands.length, VnCommandType.END));
     }
     return commands;
   }

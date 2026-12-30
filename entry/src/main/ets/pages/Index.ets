@@ -1,9 +1,10 @@
 import { promptAction, router } from '@kit.ArkUI';
-import { AppStorageKeys } from '../common/Constants';
+import { common } from '@kit.AbilityKit';
+import { AppStorageKeys, STEAM_DOWNLOAD_REGIONS, SteamDownloadRegionOption } from '../common/Constants';
 import { DiagnosticLogEntry, Logger } from '../common/Logger';
 import { OsCompat } from '../common/OsCompat';
 import { CompanionConfig, RuntimePreferences } from '../model/GalgameModels';
-import { DownloadTask, SteamGame, SteamSession } from '../model/SteamModels';
+import { DownloadTask, ExecMemProbeResult, SteamGame, SteamSession } from '../model/SteamModels';
 import { CompatLayerAdapter } from '../runtime/CompatLayerAdapter';
 import { SteamAuthService } from '../steam/SteamAuthService';
 import { SteamCloudSyncService } from '../steam/SteamCloudSyncService';
@@ -31,10 +32,14 @@ struct Index {
     externalPluginPath: ''
   };
 
+  @StorageLink(AppStorageKeys.DOWNLOAD_CELL_ID) downloadCellId: number = 0;
+  @StorageLink(AppStorageKeys.EXEC_MEM_PROBE) execProbe: ExecMemProbeResult | null = null;
+
   @State currentTab: number = 0;
   @State games: SteamGame[] = [];
   @State filterMode: string = 'all'; // 'all' | 'vn' | 'installed'
   @State searchKeyword: string = '';
+  @State lookingUpAppId: boolean = false;
   @State loadingLibrary: boolean = false;
   @State syncingAllCloud: boolean = false;
   @State companionHost: string = 'http://192.168.1.100:8765';
@@ -43,6 +48,7 @@ struct Index {
   @State webApiKeyInput: string = '';
   @State showLogs: boolean = false;
   @State recentLogs: DiagnosticLogEntry[] = [];
+  @State lastCrashText: string = '';
 
   aboutToAppear(): void {
     const savedSession = SteamAuthService.getInstance().getSession();
@@ -87,6 +93,35 @@ struct Index {
       AppStorage.setOrCreate(AppStorageKeys.LIBRARY, this.games);
     } finally {
       this.loadingLibrary = false;
+    }
+  }
+
+  private parseDirectAppId(): number {
+    const cleaned = this.searchKeyword.trim().replace(/^#/, '');
+    if (/^\d{3,8}$/.test(cleaned)) {
+      return parseInt(cleaned, 10);
+    }
+    return 0;
+  }
+
+  private async openDirectAppId(appId: number): Promise<void> {
+    if (this.lookingUpAppId || appId <= 0) {
+      return;
+    }
+    this.lookingUpAppId = true;
+    try {
+      const existing = this.games.find((g: SteamGame) => g.appId === appId);
+      const target = existing !== undefined
+        ? existing
+        : await SteamLibraryService.getInstance().lookupAppById(appId);
+      router.pushUrl({
+        url: 'pages/GameDetailPage',
+        params: { gameJson: JSON.stringify(target) }
+      });
+    } catch (err) {
+      promptAction.showToast({ message: `查询 AppID ${appId} 失败：${Logger.formatError(err)}` });
+    } finally {
+      this.lookingUpAppId = false;
     }
   }
 
@@ -179,7 +214,7 @@ struct Index {
 
       // Search & Filter Bar
       Row({ space: 8 }) {
-        TextInput({ placeholder: '搜索 Galgame / AppID / 社团...', text: this.searchKeyword })
+        TextInput({ placeholder: '搜索 Galgame / 输入 #AppID 直下正版...', text: this.searchKeyword })
           .layoutWeight(1)
           .height(38)
           .backgroundColor('#181C2B')
@@ -200,6 +235,29 @@ struct Index {
       }
       .width('100%')
       .padding({ left: 16, right: 16 })
+
+      if (this.parseDirectAppId() > 0) {
+        Row({ space: 8 }) {
+          Text(`🎯 直连 Steam 正版源：AppID ${this.parseDirectAppId()}`)
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#FFFFFF')
+            .layoutWeight(1)
+          Button(this.lookingUpAppId ? '查询中...' : '打开下载 →')
+            .height(30)
+            .fontSize(11)
+            .backgroundColor('#7C5CFF')
+            .fontColor('#FFFFFF')
+            .borderRadius(8)
+            .onClick(() => this.openDirectAppId(this.parseDirectAppId()))
+        }
+        .width('100%')
+        .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+        .margin({ left: 16, right: 16 })
+        .backgroundColor('#241F45')
+        .borderRadius(10)
+        .border({ width: 1, color: '#7C5CFF' })
+      }
 
       Row({ space: 6 }) {
         Text(`全部 (${this.games.length})`)
@@ -413,18 +471,91 @@ struct Index {
           .fontColor('#FFFFFF')
           .width('100%')
 
-        // HarmonyOS 5 / 6 / 7 runtime capability card
+        // HarmonyOS 5 / 6 / 7 runtime capability & Hardware ExecMem Probe card
         Column({ space: 6 }) {
-          Text('🛡 纯血鸿蒙运行时环境')
+          Text('🛡 纯血鸿蒙运行时 & 防闪退守护')
             .fontSize(14)
             .fontWeight(FontWeight.Bold)
             .fontColor('#2EE59D')
           Text(OsCompat.summaryText())
             .fontSize(12)
             .fontColor('#E4E8F7')
-          Text(`C++ NAPI 核心：${galEngine.getEngineVersion()}`)
+          Text(`C++17 内核：${galEngine.getEngineVersion()}`)
             .fontSize(11)
             .fontColor('#9AA3C2')
+          if (this.execProbe !== null) {
+            Text(`硬件内核探针：RWX=${this.execProbe.anonRwx ? '✅' : '❌'} · RW→RX=${this.execProbe.anonExecExecuted ? '✅' : '❌'} · fork=${this.execProbe.forkSupported ? '✅' : '❌'}`)
+              .fontSize(11)
+              .fontColor(this.execProbe.anonExecExecuted ? '#2EE59D' : '#FFB703')
+            Text(this.execProbe.summary)
+              .fontSize(11)
+              .lineHeight(16)
+              .fontColor('#B8C0DC')
+          }
+          Row({ space: 8 }) {
+            Button('检查崩溃报告')
+              .height(28)
+              .fontSize(11)
+              .backgroundColor('#252C48')
+              .fontColor('#DCE3FF')
+              .onClick(() => {
+                const ctx = getContext(this) as common.UIAbilityContext;
+                const rep = galEngine.readLastCrashReport(ctx.filesDir);
+                this.lastCrashText = rep.length > 0 ? rep : '✅ 暂无原生崩溃记录（CrashGuard 运行正常）';
+              })
+            Button('释放档案缓存')
+              .height(28)
+              .fontSize(11)
+              .backgroundColor('#252C48')
+              .fontColor('#DCE3FF')
+              .onClick(() => {
+                galEngine.clearArchiveCache();
+                promptAction.showToast({ message: '已清理 C++ 档案索引缓存，降低内存占用' });
+              })
+          }
+          .margin({ top: 4 })
+          if (this.lastCrashText.length > 0) {
+            Text(this.lastCrashText)
+              .fontSize(10)
+              .fontColor('#C9D5FF')
+              .padding(8)
+              .backgroundColor('#101320')
+              .borderRadius(8)
+              .width('100%')
+          }
+        }
+        .width('100%')
+        .padding(14)
+        .backgroundColor('#181C2B')
+        .borderRadius(14)
+        .alignItems(HorizontalAlign.Start)
+
+        // Steam CDN Download Region Selector (modeled on SteamDepot Android China edges)
+        Column({ space: 8 }) {
+          Text('🌐 Steam 正版下载节点（国内高速 SteamCache 优选）')
+            .fontSize(14)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#FFFFFF')
+          Text('选择就近 CDN 节点可显著提升直连下载速度并减少断连，支持自动跨区容灾与断点续传。')
+            .fontSize(11)
+            .fontColor('#8A93B2')
+          Flex({ wrap: FlexWrap.Wrap }) {
+            ForEach(STEAM_DOWNLOAD_REGIONS, (reg: SteamDownloadRegionOption) => {
+              Text(reg.label)
+                .fontSize(11)
+                .fontColor(this.downloadCellId === reg.cellId ? '#FFFFFF' : '#9AA3C2')
+                .backgroundColor(this.downloadCellId === reg.cellId ? '#7C5CFF' : '#101320')
+                .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+                .margin({ right: 6, bottom: 6 })
+                .borderRadius(8)
+                .onClick(() => {
+                  this.downloadCellId = reg.cellId;
+                  SteamDepotDownloader.getInstance().setPreferredCellId(reg.cellId);
+                  promptAction.showToast({ message: `已切换 Steam 下载节点：${reg.label}` });
+                })
+            }, (reg: SteamDownloadRegionOption) => `${reg.cellId}`)
+          }
+          .width('100%')
         }
         .width('100%')
         .padding(14)

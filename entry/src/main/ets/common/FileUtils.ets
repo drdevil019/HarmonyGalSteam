@@ -2,6 +2,7 @@ import { fileIo } from '@kit.CoreFileKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { HexCodec, Utf8Codec } from './ProtobufCodec';
 import { Logger } from './Logger';
+import galEngine from 'libgalengine.so';
 
 export interface LocalFileDescriptor {
   relativePath: string;
@@ -96,9 +97,31 @@ export class FileUtils {
     FileUtils.writeBytesAtomic(filePath, Utf8Codec.encode(text));
   }
 
+  // Native 64-bit stat() bypasses HarmonyOS NEXT ArkTS fs.statSync >= 1 GiB bug (learned from cocolinfff/HSL)
+  static safeFileSize(filePath: string): number {
+    try {
+      const nativeSz = galEngine.statFileSize(filePath);
+      if (nativeSz >= 0) {
+        return nativeSz;
+      }
+    } catch (_e) {
+      // Fallback to ArkTS statSync
+    }
+    try {
+      return fileIo.statSync(filePath).size;
+    } catch (_e) {
+      return -1;
+    }
+  }
+
   static readBytes(filePath: string): Uint8Array {
-    const stat = fileIo.statSync(filePath);
-    const buf = new ArrayBuffer(stat.size);
+    const size = FileUtils.safeFileSize(filePath);
+    if (size <= 0) {
+      return new Uint8Array(0);
+    }
+    // Guard against OOM: cap direct full-file RAM read at 64 MB
+    const safeLen = Math.min(size, 64 * 1024 * 1024);
+    const buf = new ArrayBuffer(safeLen);
     const file = fileIo.openSync(filePath, fileIo.OpenMode.READ_ONLY);
     try {
       fileIo.readSync(file.fd, buf);
@@ -133,7 +156,7 @@ export class FileUtils {
           results.push({
             relativePath: relPath,
             absolutePath: absPath,
-            size: stat.size,
+            size: Math.max(stat.size, FileUtils.safeFileSize(absPath)),
             mtimeMs: stat.mtime * 1000
           });
         }
@@ -169,18 +192,18 @@ export class FileUtils {
 
   // Streaming 1 MB chunked SHA-1 so multi-GB .xp3/.rpa archives never OOM on mobile devices
   static async computeFileSha1Hex(filePath: string): Promise<string> {
-    const stat = fileIo.statSync(filePath);
+    const totalSize = FileUtils.safeFileSize(filePath);
     const md = cryptoFramework.createMd('SHA1');
-    if (stat.size === 0) {
+    if (totalSize <= 0) {
       const digest = await md.digest();
       return HexCodec.encode(digest.data);
     }
     const chunkSize = 1024 * 1024;
-    const buf = new ArrayBuffer(Math.min(chunkSize, stat.size));
+    const buf = new ArrayBuffer(Math.min(chunkSize, totalSize));
     const file = fileIo.openSync(filePath, fileIo.OpenMode.READ_ONLY);
     try {
       let readTotal = 0;
-      while (readTotal < stat.size) {
+      while (readTotal < totalSize) {
         const readLen = fileIo.readSync(file.fd, buf);
         if (readLen <= 0) {
           break;

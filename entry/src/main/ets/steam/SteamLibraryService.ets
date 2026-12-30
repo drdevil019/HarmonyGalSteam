@@ -58,6 +58,17 @@ interface AchievementsApiResponse {
   playerstats?: AchievementsPayload;
 }
 
+interface StoreAppDetailsData {
+  name?: string;
+  developers?: string[];
+  header_image?: string;
+}
+
+interface StoreAppDetailsEnvelope {
+  success?: boolean;
+  data?: StoreAppDetailsData;
+}
+
 export class SteamLibraryService {
   private static instance: SteamLibraryService | null = null;
   private sandboxFilesDir: string = '';
@@ -143,6 +154,68 @@ export class SteamLibraryService {
       });
     }
     return games;
+  }
+
+  // Direct Steam AppID lookup (modeled on Ziqi-Yang/steam-depot-android #ID jump)
+  async lookupAppById(appId: number): Promise<SteamGame> {
+    const known = this.findKnownGalgame(appId);
+    const localCheck = this.inspectLocalInstall(appId);
+    let title = known !== null ? known.title : `Steam App ${appId}`;
+    let zhTitle = known !== null ? known.zhTitle : `Steam App ${appId}`;
+    let dev = known !== null ? known.developer : 'Steam Store';
+    let headerImg = `https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${appId}/header.jpg`;
+
+    if (known === null) {
+      const req = http.createHttp();
+      try {
+        const url = `${SteamEndpoints.STORE_API_BASE}/appdetails?appids=${appId}&l=schinese`;
+        const resp = await req.request(url, {
+          method: http.RequestMethod.GET,
+          expectDataType: http.HttpDataType.STRING,
+          connectTimeout: 8000,
+          readTimeout: 10000
+        });
+        if (resp.responseCode === 200) {
+          const mapObj = JSON.parse(resp.result as string) as Record<string, StoreAppDetailsEnvelope>;
+          const env = mapObj[String(appId)];
+          if (env !== undefined && env.success && env.data !== undefined) {
+            if (env.data.name !== undefined && env.data.name.length > 0) {
+              title = env.data.name;
+              zhTitle = env.data.name;
+            }
+            if (env.data.developers !== undefined && env.data.developers.length > 0) {
+              dev = env.data.developers[0];
+            }
+            if (env.data.header_image !== undefined && env.data.header_image.length > 0) {
+              headerImg = env.data.header_image;
+            }
+          }
+        }
+      } catch (err) {
+        Logger.warn('SteamLibrary', `Store appdetails lookup fallback for ${appId}: ${Logger.formatError(err)}`);
+      } finally {
+        req.destroy();
+      }
+    }
+
+    return {
+      appId: appId,
+      name: title,
+      zhName: zhTitle,
+      developer: dev,
+      playtimeMinutes: 0,
+      lastPlayedTimestamp: Math.floor(Date.now() / 1000),
+      headerImageUrl: headerImg,
+      isVisualNovel: true,
+      engineType: known !== null ? known.engineHint : 'unknown',
+      installedOnPhone: localCheck[0],
+      installPath: localCheck[1],
+      installedSizeBytes: localCheck[2],
+      cloudEnabled: true,
+      cloudSyncStatus: localCheck[0] ? 'synced' : 'pending_download',
+      lastCloudSyncAt: 0,
+      ufsRules: SteamCloudPlanner.extractUfsRulesFromVdf(appId, '')
+    };
   }
 
   async syncProfile(session: SteamSession): Promise<SteamSession> {

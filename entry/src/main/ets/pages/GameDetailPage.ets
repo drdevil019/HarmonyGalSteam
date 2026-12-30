@@ -5,7 +5,15 @@ import { AppStorageKeys } from '../common/Constants';
 import { FileUtils } from '../common/FileUtils';
 import { Logger } from '../common/Logger';
 import { DetectedEngineInfo, GalEngineType, RuntimePreferences } from '../model/GalgameModels';
-import { DownloadTask, SteamAchievement, SteamGame, SteamSession, UfsSaveRule } from '../model/SteamModels';
+import {
+  DownloadTask,
+  SteamAchievement,
+  SteamAppDepotPreview,
+  SteamDepotInfo,
+  SteamGame,
+  SteamSession,
+  UfsSaveRule
+} from '../model/SteamModels';
 import { CompatLayerAdapter } from '../runtime/CompatLayerAdapter';
 import { EngineDetector } from '../runtime/EngineDetector';
 import { SteamAuthService } from '../steam/SteamAuthService';
@@ -26,6 +34,8 @@ struct GameDetailPage {
   @State detected: DetectedEngineInfo | null = null;
   @State achievements: SteamAchievement[] = [];
   @State currentTask: DownloadTask | null = null;
+  @State depotPreview: SteamAppDepotPreview | null = null;
+  @State inspectingDepots: boolean = false;
   @State busy: boolean = false;
   @State statusNotice: string = '';
 
@@ -62,11 +72,15 @@ struct GameDetailPage {
       // Pre-download engine hint
       const hintFiles: string[] = this.game.engineType === 'renpy'
         ? ['game/script.rpy']
-        : (this.game.engineType === 'siglus'
-          ? ['SiglusEngine.exe']
-          : (this.game.engineType === 'unity'
-            ? ['UnityPlayer.dll']
-            : (this.game.engineType === 'web_html5' ? ['index.html'] : ['data.xp3'])));
+        : (this.game.engineType === 'artemis'
+          ? ['script/01.ast']
+          : (this.game.engineType === 'bgi'
+            ? ['sysgrp.arc']
+            : (this.game.engineType === 'siglus'
+              ? ['SiglusEngine.exe']
+              : (this.game.engineType === 'unity'
+                ? ['UnityPlayer.dll']
+                : (this.game.engineType === 'web_html5' ? ['index.html'] : ['data.xp3'])))));
       this.detected = EngineDetector.detectFromFileList(hintFiles);
     }
   }
@@ -265,6 +279,41 @@ struct GameDetailPage {
     }
   }
 
+  private async inspectOfficialDepots(): Promise<void> {
+    if (this.game === null || this.inspectingDepots) {
+      return;
+    }
+    let session = SteamAuthService.getInstance().getSession();
+    if (session === null) {
+      session = await SteamAuthService.getInstance().createDemoSession();
+      AppStorage.setOrCreate(AppStorageKeys.SESSION, session);
+    }
+    this.inspectingDepots = true;
+    try {
+      this.depotPreview = await SteamDepotDownloader.getInstance().inspectAppDepots(session, this.game.appId, 'public');
+      this.statusNotice = this.depotPreview.sourceNote;
+    } catch (err) {
+      this.statusNotice = `⚠ 正版 Depot 探测失败：${Logger.formatError(err)}`;
+    } finally {
+      this.inspectingDepots = false;
+    }
+  }
+
+  private async verifyLocalFiles(): Promise<void> {
+    if (this.game === null || this.busy) {
+      return;
+    }
+    this.busy = true;
+    this.statusNotice = '正在使用 64 位原生校验器检查本地游戏完整性...';
+    try {
+      const res = await SteamDepotDownloader.getInstance().verifyInstalledGame(this.game.appId);
+      this.statusNotice = res.summary;
+      promptAction.showToast({ message: res.summary });
+    } finally {
+      this.busy = false;
+    }
+  }
+
   private uninstallLocalGame(): void {
     if (this.game === null || this.busy || this.game.installPath.startsWith('rawfile://')) {
       return;
@@ -459,7 +508,7 @@ struct GameDetailPage {
             if (!this.game.installPath.startsWith('rawfile://')) {
               Row({ space: 8 }) {
                 if (this.game.installedOnPhone) {
-                  Button('⬇ 重下 Steam')
+                  Button('⬇ 重下')
                     .layoutWeight(1)
                     .height(34)
                     .fontSize(11)
@@ -467,9 +516,27 @@ struct GameDetailPage {
                     .fontColor('#D9CEFF')
                     .borderRadius(10)
                     .onClick(() => this.startDownloadToPhone())
+
+                  Button('✅ 校验')
+                    .layoutWeight(1)
+                    .height(34)
+                    .fontSize(11)
+                    .backgroundColor('#1A3A2E')
+                    .fontColor('#9EF0D0')
+                    .borderRadius(10)
+                    .onClick(() => this.verifyLocalFiles())
+                } else {
+                  Button(this.inspectingDepots ? '探测中...' : '🔍 查正版源')
+                    .layoutWeight(1)
+                    .height(34)
+                    .fontSize(11)
+                    .backgroundColor('#2B2654')
+                    .fontColor('#D9CEFF')
+                    .borderRadius(10)
+                    .onClick(() => this.inspectOfficialDepots())
                 }
 
-                Button(this.game.installedOnPhone ? '🎭 刷新测试包' : '🎭 安装离线测试包')
+                Button(this.game.installedOnPhone ? '🎭 测试包' : '🎭 离线测试包')
                   .layoutWeight(1)
                   .height(34)
                   .fontSize(11)
@@ -478,7 +545,7 @@ struct GameDetailPage {
                   .borderRadius(10)
                   .onClick(() => this.installOfflineDemoPackage())
 
-                Button('📂 导入本地')
+                Button('📂 导入')
                   .layoutWeight(1)
                   .height(34)
                   .fontSize(11)
@@ -487,7 +554,7 @@ struct GameDetailPage {
                   .borderRadius(10)
                   .onClick(() => this.importLocalGameFiles())
 
-                Button('🖥 Win容器')
+                Button('🖥 容器')
                   .layoutWeight(1)
                   .height(34)
                   .fontSize(11)
@@ -506,10 +573,10 @@ struct GameDetailPage {
                   })
 
                 if (this.game.installedOnPhone) {
-                  Button('🗑 清理')
-                    .width(64)
+                  Button('🗑')
+                    .width(42)
                     .height(34)
-                    .fontSize(11)
+                    .fontSize(12)
                     .backgroundColor('#3A1E2E')
                     .fontColor('#FF8EA8')
                     .borderRadius(10)
@@ -517,6 +584,30 @@ struct GameDetailPage {
                 }
               }
               .width('100%')
+            }
+
+            // Live Steam PICS Depot Preview Card
+            if (this.depotPreview !== null) {
+              Column({ space: 6 }) {
+                Text(`📦 Steam 正版源 Depot 清单（分支：${this.depotPreview.branch}）`)
+                  .fontSize(13)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor('#2EE59D')
+                Text(`可用分支：${this.depotPreview.availableBranches.join(', ')} · 预估体积：${FileUtils.formatBytes(this.depotPreview.totalEstimatedBytes)}`)
+                  .fontSize(11)
+                  .fontColor('#9AA3C2')
+                ForEach(this.depotPreview.depots, (d: SteamDepotInfo) => {
+                  Text(`• Depot ${d.depotId} (${d.osList || 'all'}) · ${FileUtils.formatBytes(d.maxSizeBytes)} · GID ${d.manifestGid.substring(0, 12)}...`)
+                    .fontSize(11)
+                    .fontColor('#C9D5FF')
+                }, (d: SteamDepotInfo) => `${d.depotId}`)
+              }
+              .width('100%')
+              .padding(12)
+              .backgroundColor('#141E2B')
+              .borderRadius(12)
+              .border({ width: 1, color: '#2B4B5C' })
+              .alignItems(HorizontalAlign.Start)
             }
 
             // Engine Compatibility Report Card
