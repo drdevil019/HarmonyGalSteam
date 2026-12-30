@@ -320,7 +320,7 @@ export class SteamDepotDownloader {
     const plain = new Uint8Array(galEngine.decryptAndDecompressSteamChunk(
       encrypted.buffer, key, chunk.uncompressedSize
     ));
-    if (plain.length !== chunk.uncompressedSize || await FileUtils.computeSha1Hex(plain) !== chunk.chunkSha1Hex) {
+    if (plain.length !== chunk.uncompressedSize || (await FileUtils.computeSha1Hex(plain)) !== chunk.chunkSha1Hex) {
       throw new Error(`Invalid chunk at offset ${chunk.offset}`);
     }
     return plain;

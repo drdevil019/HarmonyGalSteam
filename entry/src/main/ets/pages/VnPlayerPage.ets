@@ -52,7 +52,7 @@ struct VnPlayerPage {
     this.stopAutoSkip();
     this.applyLandscape(false);
     // Auto-flush Steam Cloud on exit if enabled
-    if (this.game !== null && this.prefs !== null && this.prefs.autoCloudSyncOnExit) {
+    if (this.game !== null && this.game.cloudEnabled && this.prefs !== null && this.prefs.autoCloudSyncOnExit) {
       const session = SteamAuthService.getInstance().getSession();
       SaveBridgeManager.getInstance().syncNowIfEnabled(session, this.game.appId, this.game.ufsRules, true);
     }
@@ -198,7 +198,8 @@ struct VnPlayerPage {
     if (this.game === null) {
       return;
     }
-    this.saveSlots = SaveBridgeManager.getInstance().listVnSlots(this.game.appId, this.getPrimaryUfsRoot(), 12);
+    this.saveSlots = SaveBridgeManager.getInstance().listVnSlots(this.game.appId, this.getPrimaryUfsRoot(), 12,
+      SteamAuthService.getInstance().getSession());
   }
 
   private async saveToSlot(slotId: number): Promise<void> {
@@ -215,14 +216,21 @@ struct VnPlayerPage {
       playtimeSeconds: Math.floor((Date.now() - this.startedAtMs) / 1000),
       sceneState: this.vm.exportSnapshot()
     };
-    SaveBridgeManager.getInstance().saveVnSlot(this.game.appId, slot, this.getPrimaryUfsRoot());
+    try {
+      SaveBridgeManager.getInstance().saveVnSlot(this.game.appId, slot, this.getPrimaryUfsRoot(),
+        SteamAuthService.getInstance().getSession());
+    } catch (_err) {
+      this.cloudSyncBadge = '本地保存失败';
+      promptAction.showToast({ message: '本地保存失败，请检查剩余存储空间后重试' });
+      return;
+    }
     this.refreshSlots();
     this.cloudSyncBadge = '☁ 同步中...';
     const ok = await SaveBridgeManager.getInstance().syncNowIfEnabled(
       SteamAuthService.getInstance().getSession(),
       this.game.appId,
       this.game.ufsRules,
-      this.prefs?.autoCloudSyncOnSave ?? true
+      this.game.cloudEnabled && (this.prefs?.autoCloudSyncOnSave ?? true)
     );
     this.cloudSyncBadge = ok ? '☁ 已同步' : '☁ 已本地保存';
     promptAction.showToast({ message: `已保存至槽位 ${slotId + 1}${ok ? ' 并同步 Steam Cloud' : ''}` });
@@ -232,7 +240,8 @@ struct VnPlayerPage {
     if (this.game === null || this.vm === null) {
       return;
     }
-    const loaded = SaveBridgeManager.getInstance().loadVnSlot(this.game.appId, slotId, this.getPrimaryUfsRoot());
+    const loaded = SaveBridgeManager.getInstance().loadVnSlot(this.game.appId, slotId, this.getPrimaryUfsRoot(),
+      SteamAuthService.getInstance().getSession());
     if (loaded === null) {
       promptAction.showToast({ message: `槽位 ${slotId + 1} 为空` });
       return;

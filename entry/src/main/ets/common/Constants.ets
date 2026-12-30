@@ -86,6 +86,15 @@ export class SteamUfsRoot {
   static readonly LINUX_XDG_DATA_HOME: string = 'linuxxdgdatahome';
   static readonly MAC_HOME: string = 'machome';
 
+  static fromSandboxSubdir(subdir: string): string {
+    const names: string[] = ['GameInstall', 'WinMyDocuments', 'WinAppDataLocal', 'WinAppDataRoaming',
+      'WinSavedGames', 'SteamCloudDocuments', 'LinuxHome', 'LinuxXdgDataHome', 'MacHome', 'Default'];
+    for (let i = 0; i < names.length; i++) {
+      if (SteamUfsRoot.toSandboxSubdir(names[i]) === subdir) return names[i];
+    }
+    throw new Error(`Unknown save directory: ${subdir}`);
+  }
+
   static toSandboxSubdir(rootName: string): string {
     const normalized = rootName.trim().toLowerCase();
     switch (normalized) {

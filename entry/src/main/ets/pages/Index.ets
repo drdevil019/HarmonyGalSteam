@@ -104,32 +104,41 @@ struct Index {
       promptAction.showToast({ message: '请先登录 Steam 账号或启用体验沙盒' });
       return;
     }
+    if (this.syncingAllCloud) return;
+    const session = this.session;
     this.syncingAllCloud = true;
     let syncedGames = 0;
     let conflictGames = 0;
+    let failedGames = 0;
     try {
       const cloud = SteamCloudSyncService.getInstance();
       for (let i = 0; i < this.games.length; i++) {
+        if (this.session === null || this.session.steamId64 !== session.steamId64) break;
         const g = this.games[i];
-        if (!g.installedOnPhone || !g.cloudEnabled) {
-          continue;
-        }
-        const plan = await cloud.planSync(this.session, g.appId, g.ufsRules);
-        if (plan.conflicts.length > 0) {
-          g.cloudSyncStatus = 'conflict';
-          conflictGames++;
-        } else {
-          await cloud.executeSyncPlan(this.session, plan);
-          g.cloudSyncStatus = 'synced';
-          g.lastCloudSyncAt = Date.now();
-          syncedGames++;
+        if (!g.installedOnPhone || !g.cloudEnabled) continue;
+        try {
+          const plan = await cloud.planSync(session, g.appId, g.ufsRules);
+          const result = await cloud.executeSyncPlan(session, plan);
+          if (result.conflictCount > 0) {
+            g.cloudSyncStatus = 'conflict';
+            conflictGames++;
+          } else if (result.errors.length > 0) {
+            g.cloudSyncStatus = 'failed';
+            failedGames++;
+          } else {
+            g.cloudSyncStatus = 'synced';
+            g.lastCloudSyncAt = Date.now();
+            syncedGames++;
+          }
+        } catch (_err) {
+          g.cloudSyncStatus = 'failed';
+          failedGames++;
         }
       }
+      this.games = this.games.slice();
       promptAction.showToast({
-        message: `批量云同步完成：成功 ${syncedGames} 款${conflictGames > 0 ? `，冲突 ${conflictGames} 款` : ''}`
+        message: `批量同步：成功 ${syncedGames} 款，冲突 ${conflictGames} 款，失败 ${failedGames} 款`
       });
-    } catch (err) {
-      promptAction.showToast({ message: `云同步出错：${String(err)}` });
     } finally {
       this.syncingAllCloud = false;
     }
@@ -307,6 +316,7 @@ struct Index {
           .backgroundColor('#23A872')
           .fontColor('#FFFFFF')
           .borderRadius(10)
+          .enabled(!this.syncingAllCloud)
           .onClick(() => this.syncAllInstalledCloudSaves())
       }
       .width('100%')
@@ -398,6 +408,18 @@ struct Index {
             Toggle({ type: ToggleType.Switch, isOn: this.prefs.autoCloudSyncOnSave })
               .onChange((val: boolean) => {
                 this.prefs.autoCloudSyncOnSave = val;
+              })
+          }
+          .width('100%')
+
+          Row() {
+            Text('退出原生播放器时自动同步')
+              .fontSize(13)
+              .fontColor('#D1D7EC')
+              .layoutWeight(1)
+            Toggle({ type: ToggleType.Switch, isOn: this.prefs.autoCloudSyncOnExit })
+              .onChange((val: boolean) => {
+                this.prefs.autoCloudSyncOnExit = val;
               })
           }
           .width('100%')

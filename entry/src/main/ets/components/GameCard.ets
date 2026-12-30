@@ -51,6 +51,7 @@ export struct GameCard {
 
   private cloudBadgeText(): string {
     if (this.game.cloudSyncStatus === 'synced') return '☁ 已同步';
+    if (this.game.cloudSyncStatus === 'failed') return '同步失败';
     if (this.game.cloudSyncStatus === 'conflict') return '⚠ 存档冲突';
     if (this.game.cloudSyncStatus === 'pending_upload') return '↑ 待上传';
     if (this.game.cloudSyncStatus === 'pending_download') return '↓ 云端可拉取';

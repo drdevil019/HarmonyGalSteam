@@ -15,6 +15,7 @@ export class WebRuntimeBridge {
   private readonly ufsRoot: string;
   private readonly rules: UfsSaveRule[];
   private readonly session: SteamSession | null;
+  private readonly autoSync: boolean;
   private readonly onToast: (msg: string) => void;
 
   constructor(
@@ -23,7 +24,8 @@ export class WebRuntimeBridge {
     ufsRoot: string,
     rules: UfsSaveRule[],
     session: SteamSession | null,
-    onToast: (msg: string) => void
+    onToast: (msg: string) => void,
+    autoSync: boolean = true
   ) {
     this.appId = appId;
     this.gameDir = gameDir;
@@ -31,6 +33,7 @@ export class WebRuntimeBridge {
     this.rules = rules;
     this.session = session;
     this.onToast = onToast;
+    this.autoSync = autoSync;
   }
 
   static guessMimeType(filePath: string): string {
@@ -81,9 +84,14 @@ export class WebRuntimeBridge {
   // Methods exposed to JS inside ArkWeb via controller.registerJavaScriptProxy(..., 'HarmonySteamBridge', ...)
   saveCloudSlot(slotKey: string, jsonPayload: string): boolean {
     try {
-      SaveBridgeManager.getInstance().saveWebStoragePayload(this.appId, slotKey, jsonPayload, this.ufsRoot);
-      SaveBridgeManager.getInstance().syncNowIfEnabled(this.session, this.appId, this.rules, true);
-      this.onToast('存档已写入并触发 Steam Cloud 同步');
+      SaveBridgeManager.getInstance().saveWebStoragePayload(this.appId, slotKey, jsonPayload, this.ufsRoot, this.session);
+      this.onToast('已保存到手机');
+      if (this.autoSync && this.session !== null) {
+        SaveBridgeManager.getInstance().syncNowIfEnabled(this.session, this.appId, this.rules, true)
+          .then((ok: boolean) => {
+            if (!ok) this.onToast('同步未完成，请在云存档页检查');
+          });
+      }
       return true;
     } catch (err) {
       Logger.error('WebRuntime', `saveCloudSlot failed: ${String(err)}`);
@@ -92,7 +100,7 @@ export class WebRuntimeBridge {
   }
 
   loadCloudSlot(slotKey: string): string {
-    return SaveBridgeManager.getInstance().loadWebStoragePayload(this.appId, slotKey, this.ufsRoot);
+    return SaveBridgeManager.getInstance().loadWebStoragePayload(this.appId, slotKey, this.ufsRoot, this.session);
   }
 
   unlockAchievement(achievementId: string): boolean {

@@ -32,6 +32,9 @@ const MODULES = [
   'steam/SteamCmFramer.ets',
   'steam/SteamManifestParser.ets',
   'steam/SteamCloudPlanner.ets',
+  'steam/SteamCloudProtocol.ets',
+  'steam/SteamCloudSyncService.ets',
+  'runtime/SaveBridgeManager.ets',
   'runtime/EngineDetector.ets',
   'runtime/VnScriptEngine.ets',
 ];
@@ -72,6 +75,8 @@ for (const rel of MODULES) {
   // Append .ts extension to relative ESM imports for Node 24 strict ESM resolution
   code = code.replace(/from\s+'(\.[^']+)'/g, "from '$1.ts'");
   code = code.replace(/from '(?:@kit\.\w+|libgalengine\.so|\.\/SteamCmClient\.ts)'/g, `from '${platform}'`)
+    .replace('SteamCloudPlanner, SyncBaselineRecord', 'SteamCloudPlanner, type SyncBaselineRecord')
+    .replace("import { VnSaveSlot }", "import type { VnSaveSlot }")
     .replace('KNOWN_STEAM_GALGAMES, KnownGalgameEntry,', 'KNOWN_STEAM_GALGAMES, type KnownGalgameEntry,');
   fs.writeFileSync(dstPath, code, 'utf8');
 }
@@ -363,4 +368,6 @@ label left_branch:
 
 const { runTransferTests } = await import('./test_transfers.mjs');
 await runTransferTests(test, loadMod, tmpDir);
+const { runCloudTests } = await import('./test_cloud.mjs');
+await runCloudTests(test, loadMod, tmpDir);
 console.log(`\nTotal passed: ${passed} / ${total} ArkTS test suites`);
